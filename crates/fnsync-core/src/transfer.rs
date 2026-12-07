@@ -1,0 +1,582 @@
+//! High-level transfer operations (`uploader`, `downloader`, `deleter`, `rename`, `gendir`, `travel`)
+//! using [`crate::sync_client::SyncClient`] and `fast_rsync`.
+//!
+//! Matches `docs/03-auth-and-sync-protocol.md` §6 (`uploader.rs`, `downloader.rs`, `deleter.rs`, `travel.rs`).
+
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use fast_rsync::{apply as rsync_apply, diff as rsync_diff, Signature, SignatureOptions};
+use fnsync_proto::http_sync::{
+    compute_md5_hex, compute_x_checksum, normalize_slashes, rsync_signature_options, TravelType,
+};
+use fnsync_proto::models::{ChildExistence, FolderLayerInfo};
+use fnsync_proto::pb::{travel_node, FilterRule, TravelDirAttr};
+use futures_util::StreamExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::error::{CoreError, CoreResult};
+use crate::hooks::HydrationSink;
+use crate::sync_client::{GenApplyRequest, SyncClient, SyncResponseMeta};
+
+/// Options for [`upload_file`].
+#[derive(Clone, Debug, Default)]
+pub struct UploadOptions {
+    /// Known remote server base version (`None` for brand-new remote files).
+    pub sync_base_version: Option<i64>,
+    /// Path generation counter (`x-path-generation`).
+    pub path_generation: u64,
+    /// Optional content version (`x-sync-content-version`).
+    pub content_version: Option<i64>,
+    /// Enable `fast_rsync` delta upload when `sync_base_version.is_some()`.
+    pub use_rsync: bool,
+}
+
+/// Outcome of [`upload_file`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadOutcome {
+    /// Upload or delta applied cleanly on NAS.
+    Uploaded {
+        /// New server version reported in `x-version`.
+        server_version: Option<i64>,
+        /// Bytes transmitted over HTTP body.
+        bytes_sent: u64,
+        /// Whether `fast_rsync` delta mode was used.
+        used_rsync: bool,
+    },
+    /// Server reported `"nochange"` / `"Server file no change"`.
+    NoChange {
+        /// Existing server version if returned.
+        server_version: Option<i64>,
+    },
+    /// Dual-side modification conflict reported by NAS (`apply_conflict` / `conflict`).
+    Conflict {
+        /// Conflict description from server.
+        reason: String,
+    },
+}
+
+/// Options for [`download_to_file`].
+#[derive(Clone, Debug, Default)]
+pub struct DownloadOptions {
+    /// Expected remote file size.
+    pub expected_size: Option<u64>,
+    /// Expected remote server version (`x-base-version`).
+    pub base_version: Option<i64>,
+    /// Allow `fast_rsync` delta download via `POST /sync/gendiff` when local file already exists.
+    pub use_rsync_if_local_exists: bool,
+    /// Resume partial download from existing `.fnpart` staging file if present.
+    pub resume_partial: bool,
+}
+
+/// Outcome of [`download_to_file`] or [`hydrate_to_sink`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadOutcome {
+    /// Server version returned in `x-version`.
+    pub server_version: Option<i64>,
+    /// Server modification timestamp (Unix seconds).
+    pub fmtime_secs: Option<u64>,
+    /// Server creation timestamp (Unix seconds).
+    pub fctime_secs: Option<u64>,
+    /// Final file byte size.
+    pub bytes_written: u64,
+    /// `true` if `POST /sync/gendiff` returned `"nodiff"` (metadata-only update).
+    pub no_diff: bool,
+    /// `true` if `fast_rsync` delta was applied.
+    pub used_rsync: bool,
+}
+
+/// Flattened entry returned by [`travel_tree_flat`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTreeEntry {
+    /// Relative or normalized path from the travel root.
+    pub path: String,
+    /// `true` for directories (`TravelDirAttr`), `false` for files (`TravelFileAttr`).
+    pub is_dir: bool,
+    /// Creation time (Unix seconds).
+    pub ct: Option<u64>,
+    /// Modification time (Unix seconds).
+    pub mt: Option<u64>,
+    /// File size in bytes (`0` for directories).
+    pub size: u64,
+    /// Optional server checksum bytes.
+    pub checksum: Vec<u8>,
+    /// Tombstone flag.
+    pub deleted: bool,
+}
+
+/// Uploads a local file to `remote_path`, using `fast_rsync` (`POST /sync/gensign` -> `diff` -> `POST /sync/genapply`)
+/// when `opts.use_rsync && opts.sync_base_version.is_some()`, or full body upload otherwise (`03` §6.2).
+pub async fn upload_file(
+    client: &SyncClient,
+    local_path: &Path,
+    remote_path: &str,
+    opts: UploadOptions,
+) -> CoreResult<UploadOutcome> {
+    let meta = tokio::fs::metadata(local_path).await?;
+    let file_size = meta.len();
+    let fmtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(system_time_to_unix_secs)
+        .unwrap_or(0);
+    let file_ct_secs = meta
+        .created()
+        .ok()
+        .and_then(system_time_to_unix_secs)
+        .unwrap_or(fmtime_secs);
+
+    let mut local_bytes = Vec::with_capacity(file_size as usize);
+    tokio::fs::File::open(local_path)
+        .await?
+        .read_to_end(&mut local_bytes)
+        .await?;
+
+    let checksum = compute_x_checksum(file_size, remote_path);
+
+    let mut body = Bytes::from(local_bytes.clone());
+    let mut used_rsync = false;
+    let mut diff_md5 = None;
+
+    if opts.use_rsync && opts.sync_base_version.is_some() {
+        if let Ok(sig_resp) = client.gen_sign(remote_path).await {
+            if let Ok(sig) = Signature::deserialize(sig_resp.signature_bytes) {
+                let indexed = sig.index();
+                let mut delta = Vec::new();
+                if rsync_diff(&indexed, &local_bytes, &mut delta).is_ok()
+                    && delta.len() < local_bytes.len()
+                {
+                    diff_md5 = Some(compute_md5_hex(&delta));
+                    body = Bytes::from(delta);
+                    used_rsync = true;
+                }
+            }
+        }
+    }
+
+    let req = GenApplyRequest {
+        remote_path: remote_path.to_string(),
+        sync_base_version: opts.sync_base_version,
+        checksum,
+        offset: 0,
+        fmtime_secs,
+        file_ct_secs,
+        path_generation: opts.path_generation,
+        need_rsync: used_rsync,
+        diff_md5,
+        content_version: opts.content_version,
+        body,
+    };
+
+    let bytes_sent = req.body.len() as u64;
+    let resp_meta = match client.gen_apply(req.clone()).await {
+        Ok(m) => m,
+        Err(CoreError::StaleRenamedPath(_)) => {
+            // `03` §6.2: "stale upload after rename, retry once after 1s"
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            client.gen_apply(req).await?
+        }
+        Err(CoreError::Conflict { reason, .. }) => {
+            return Ok(UploadOutcome::Conflict { reason });
+        }
+        Err(e) => return Err(e),
+    };
+
+    if let Some(res) = resp_meta.result.as_deref() {
+        let lower = res.to_ascii_lowercase();
+        if lower == "nochange" || lower.contains("no change") {
+            return Ok(UploadOutcome::NoChange {
+                server_version: resp_meta.version,
+            });
+        }
+    }
+
+    Ok(UploadOutcome::Uploaded {
+        server_version: resp_meta.version,
+        bytes_sent,
+        used_rsync,
+    })
+}
+
+/// Downloads a remote file to `local_path` using atomic staging and `fast_rsync` delta when applicable (`03` §6.3).
+pub async fn download_to_file(
+    client: &SyncClient,
+    remote_path: &str,
+    local_path: &Path,
+    opts: DownloadOptions,
+    progress_cb: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+) -> CoreResult<DownloadOutcome> {
+    if let Some(parent) = local_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    // Attempt `POST /sync/gendiff` delta path when local base file exists.
+    if opts.use_rsync_if_local_exists && local_path.exists() {
+        let local_bytes = tokio::fs::read(local_path).await?;
+        let sig_opts: SignatureOptions = rsync_signature_options(local_bytes.len() as u64);
+        let sig = Signature::calculate(&local_bytes, sig_opts);
+        let sig_bytes = Bytes::from(sig.serialized().to_vec());
+        let diff_resp = client.gen_diff(remote_path, sig_bytes, 0, None).await?;
+
+        if diff_resp.no_diff {
+            apply_remote_timestamps(local_path, diff_resp.meta.fmtime)?;
+            return Ok(DownloadOutcome {
+                server_version: diff_resp.meta.version,
+                fmtime_secs: diff_resp.meta.fmtime,
+                fctime_secs: diff_resp.meta.fctime,
+                bytes_written: local_bytes.len() as u64,
+                no_diff: true,
+                used_rsync: true,
+            });
+        }
+
+        let staging = staging_path_for(local_path);
+        let mut patched = Vec::new();
+        rsync_apply(&local_bytes, &diff_resp.delta_bytes, &mut patched)
+            .map_err(|e| CoreError::Rsync(format!("fast_rsync apply failed: {e}")))?;
+
+        let written = patched.len() as u64;
+        tokio::fs::write(&staging, &patched).await?;
+        apply_remote_timestamps(&staging, diff_resp.meta.fmtime)?;
+        atomic_replace_file(&staging, local_path).await?;
+
+        if let Some(cb) = progress_cb {
+            cb(written, written);
+        }
+        return Ok(DownloadOutcome {
+            server_version: diff_resp.meta.version,
+            fmtime_secs: diff_resp.meta.fmtime,
+            fctime_secs: diff_resp.meta.fctime,
+            bytes_written: written,
+            no_diff: false,
+            used_rsync: true,
+        });
+    }
+
+    // Full or range-resumed streaming download via `GET /sync/upload`.
+    let staging = staging_path_for(local_path);
+    let existing_len = if opts.resume_partial && staging.exists() {
+        tokio::fs::metadata(&staging).await.map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let expected = opts.expected_size.unwrap_or(0);
+    let stream_resp = client
+        .download_stream(
+            remote_path,
+            expected,
+            opts.base_version,
+            (existing_len > 0).then_some(existing_len),
+        )
+        .await?;
+
+    let meta = stream_resp.meta.clone();
+    let append = stream_resp.status == 206 && existing_len > 0;
+    let total_expected = meta
+        .origin_len
+        .or(opts.expected_size)
+        .unwrap_or(0);
+
+    let mut file = if append {
+        tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&staging)
+            .await?
+    } else {
+        tokio::fs::File::create(&staging).await?
+    };
+
+    let mut written = if append { existing_len } else { 0 };
+    let mut stream = stream_resp.response.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res?;
+        client.bandwidth().download.acquire(chunk.len()).await;
+        client.bandwidth().meter.add_rx(chunk.len() as u64);
+        file.write_all(&chunk).await?;
+        written += chunk.len() as u64;
+        if let Some(cb) = progress_cb {
+            cb(written, total_expected.max(written));
+        }
+    }
+    file.flush().await?;
+    drop(file);
+
+    if let Some(expected_total) = meta.origin_len.or(opts.expected_size) {
+        if expected_total > 0 && written < expected_total {
+            return Err(CoreError::SyncHttp {
+                status: stream_resp.status,
+                message: format!(
+                    "server incomplete body: expected {expected_total} bytes, got {written}"
+                ),
+            });
+        }
+    }
+
+    apply_remote_timestamps(&staging, meta.fmtime)?;
+    atomic_replace_file(&staging, local_path).await?;
+
+    Ok(DownloadOutcome {
+        server_version: meta.version,
+        fmtime_secs: meta.fmtime,
+        fctime_secs: meta.fctime,
+        bytes_written: written,
+        no_diff: false,
+        used_rsync: false,
+    })
+}
+
+/// Streams a remote file directly into a [`HydrationSink`] (e.g. `fnsync-cfapi`'s `DemandWriter`).
+pub async fn hydrate_to_sink(
+    client: &SyncClient,
+    remote_path: &str,
+    expected_size: u64,
+    base_version: Option<i64>,
+    start_offset: u64,
+    sink: &mut dyn HydrationSink,
+    progress_cb: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+) -> CoreResult<DownloadOutcome> {
+    let stream_resp = match client
+        .download_stream(
+            remote_path,
+            expected_size,
+            base_version,
+            (start_offset > 0).then_some(start_offset),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = sink.abort(&e.to_string()).await;
+            return Err(e);
+        }
+    };
+
+    let meta = stream_resp.meta.clone();
+    let total_expected = meta.origin_len.unwrap_or(expected_size);
+    let mut offset = meta.content_offset.unwrap_or(start_offset);
+    let mut stream = stream_resp.response.bytes_stream();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                let err = CoreError::Http(e);
+                let _ = sink.abort(&err.to_string()).await;
+                return Err(err);
+            }
+        };
+        client.bandwidth().download.acquire(chunk.len()).await;
+        client.bandwidth().meter.add_rx(chunk.len() as u64);
+        if let Err(e) = sink.write_chunk(offset, &chunk).await {
+            let _ = sink.abort(&e.to_string()).await;
+            return Err(e);
+        }
+        offset += chunk.len() as u64;
+        if let Some(cb) = progress_cb {
+            cb(offset, total_expected.max(offset));
+        }
+    }
+
+    if total_expected > 0 && offset < total_expected {
+        let msg = format!(
+            "server incomplete body during hydration: expected {total_expected}, got {offset}"
+        );
+        let _ = sink.abort(&msg).await;
+        return Err(CoreError::SyncHttp {
+            status: stream_resp.status,
+            message: msg,
+        });
+    }
+
+    sink.finish().await?;
+    Ok(DownloadOutcome {
+        server_version: meta.version,
+        fmtime_secs: meta.fmtime,
+        fctime_secs: meta.fctime,
+        bytes_written: offset,
+        no_diff: false,
+        used_rsync: false,
+    })
+}
+
+/// Deletes a remote path (`DELETE /sync/delete`), treating `"remote file already absent"` / 404 as success.
+pub async fn delete_remote(
+    client: &SyncClient,
+    remote_path: &str,
+    file_size: u64,
+    base_version: Option<i64>,
+) -> CoreResult<bool> {
+    match client.delete(remote_path, file_size, base_version).await {
+        Ok(meta) => Ok(meta.result.as_deref() != Some("PathNotExists")),
+        Err(CoreError::SyncHttp { status, message })
+            if status == 404
+                || message.to_ascii_lowercase().contains("already absent")
+                || message.contains("PathNotExists") =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Renames or moves a remote path (`POST /sync/rename`).
+pub async fn rename_remote(
+    client: &SyncClient,
+    src_path: &str,
+    dst_path: &str,
+    base_version: Option<i64>,
+) -> CoreResult<SyncResponseMeta> {
+    client.rename(src_path, dst_path, base_version).await
+}
+
+/// Ensures a remote directory chain exists by calling `GET /sync/gendir` for each segment.
+pub async fn ensure_remote_dir_chain(client: &SyncClient, rel_dir: &str) -> CoreResult<()> {
+    let norm = normalize_slashes(rel_dir);
+    let mut acc = String::new();
+    for seg in norm.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        client.gen_dir(&acc).await?;
+    }
+    Ok(())
+}
+
+/// Traverses the NAS tree via `POST /sync/travel` and flattens [`TravelDirAttr`] into [`RemoteTreeEntry`].
+pub async fn travel_tree_flat(
+    client: &SyncClient,
+    remote_path: &str,
+    travel_type: TravelType,
+    check_acl: bool,
+    filter_rule: &FilterRule,
+) -> CoreResult<Vec<RemoteTreeEntry>> {
+    let (_, tree) = client
+        .travel(remote_path, travel_type, check_acl, filter_rule, false)
+        .await?;
+    let mut out = Vec::new();
+    flatten_travel_dir(&tree, &mut out);
+    Ok(out)
+}
+
+/// Converts a shallow `POST /sync/travel` listing into lazy UI [`FolderLayerInfo`] entries (`01` §2.8).
+pub async fn travel_folder_layer(
+    client: &SyncClient,
+    watch_root: &str,
+    parent_rel_path: &str,
+) -> CoreResult<Vec<FolderLayerInfo>> {
+    let norm_root = normalize_slashes(watch_root).trim_end_matches('/').to_string();
+    let norm_parent = normalize_slashes(parent_rel_path)
+        .trim_matches('/')
+        .to_string();
+    let target = if norm_parent.is_empty() {
+        norm_root.clone()
+    } else {
+        format!("{norm_root}/{norm_parent}")
+    };
+
+    let rule = FilterRule {
+        only_dir: true,
+        ignore_dotfiles: true,
+        ignore_extensions: Vec::new(),
+        size_lower_bound: None,
+        size_upper_bound: None,
+    };
+    let (_, dir_attr) = client
+        .travel(&target, TravelType::Shallow, true, &rule, false)
+        .await?;
+
+    let mut layers = Vec::new();
+    for child in dir_attr.dirs {
+        if let Some(travel_node::Node::D(sub)) = child.node {
+            if sub.deleted {
+                continue;
+            }
+            let sub_norm = normalize_slashes(&sub.path);
+            let rel = sub_norm
+                .strip_prefix(&norm_root)
+                .unwrap_or(&sub_norm)
+                .trim_matches('/')
+                .to_string();
+            let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+            let child_existence = if sub.dirs.is_empty() {
+                ChildExistence::Unknown
+            } else {
+                ChildExistence::HasChildren
+            };
+            layers.push(FolderLayerInfo {
+                relative_path: rel,
+                parent_relative_path: norm_parent.clone(),
+                full_path: sub_norm,
+                name,
+                source: "nas".to_string(),
+                child_existence,
+            });
+        }
+    }
+    Ok(layers)
+}
+
+fn flatten_travel_dir(dir: &TravelDirAttr, out: &mut Vec<RemoteTreeEntry>) {
+    for node in &dir.dirs {
+        match &node.node {
+            Some(travel_node::Node::F(file)) => {
+                out.push(RemoteTreeEntry {
+                    path: normalize_slashes(&file.path),
+                    is_dir: false,
+                    ct: file.ct,
+                    mt: file.mt,
+                    size: file.sz.unwrap_or(0),
+                    checksum: file.chksum.clone(),
+                    deleted: file.deleted,
+                });
+            }
+            Some(travel_node::Node::D(sub)) => {
+                out.push(RemoteTreeEntry {
+                    path: normalize_slashes(&sub.path),
+                    is_dir: true,
+                    ct: sub.ct,
+                    mt: sub.mt,
+                    size: 0,
+                    checksum: Vec::new(),
+                    deleted: sub.deleted,
+                });
+                flatten_travel_dir(sub, out);
+            }
+            None => {}
+        }
+    }
+}
+
+fn staging_path_for(target: &Path) -> std::path::PathBuf {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    target.with_file_name(format!(".{name}.fnsync_tmp"))
+}
+
+async fn atomic_replace_file(staging: &Path, target: &Path) -> CoreResult<()> {
+    if target.exists() {
+        let _ = tokio::fs::remove_file(target).await;
+    }
+    tokio::fs::rename(staging, target).await?;
+    Ok(())
+}
+
+fn apply_remote_timestamps(path: &Path, fmtime_secs: Option<u64>) -> CoreResult<()> {
+    let Some(secs) = fmtime_secs else {
+        return Ok(());
+    };
+    let mtime = UNIX_EPOCH + Duration::from_secs(secs);
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.set_modified(mtime)?;
+    Ok(())
+}
+
+fn system_time_to_unix_secs(st: SystemTime) -> Option<u64> {
+    st.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+}

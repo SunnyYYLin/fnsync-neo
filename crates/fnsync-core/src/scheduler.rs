@@ -1,0 +1,759 @@
+//! Actor coordination, path deduplication, status tracking, 3-way diff planning,
+//! and event-triggered network recovery (`scheduler.rs`).
+//!
+//! Matches `docs/04-cfapi-sync-engine.md` §6 (`task_state`, `path_task_state`,
+//! `task_dispatcher`, `status_tracker`, `network_recovery`) and `docs/01-frontend-and-db.md` §4.2.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fnsync_proto::models::{
+    ExtendedLog, GlobalTasksStatus, SyncMode, SyncTotalStatus, TaskStatus, TrafficStat,
+};
+use tokio::sync::{broadcast, Mutex, Notify, RwLock, Semaphore, SemaphorePermit};
+
+use crate::error::{CoreError, CoreResult};
+use crate::filter::normalize_rel_path;
+use crate::store::BaseVersionRecord;
+use crate::sync_client::TrafficMeter;
+
+/// Broadcast events emitted by [`StatusTracker`] and [`crate::engine::SyncEngine`] to `fnsync-app`.
+#[derive(Clone, Debug)]
+pub enum EngineEvent {
+    /// A task's [`TaskStatus`] changed (`"update_task_status"`).
+    TaskStatusChanged {
+        /// Task ID.
+        task_id: i64,
+        /// New [`TaskStatus`].
+        status: TaskStatus,
+    },
+    /// Aggregate global status changed.
+    GlobalStatusUpdated {
+        /// Computed [`SyncTotalStatus`].
+        total_status: SyncTotalStatus,
+        /// Full [`GlobalTasksStatus`] breakdown.
+        summary: GlobalTasksStatus,
+    },
+    /// Active transfer progress list updated (`"progress"`).
+    Progress {
+        /// Active transfer entries.
+        extended_logs: Vec<ExtendedLog>,
+    },
+    /// A new sync log row was persisted (`"log-update"`).
+    LogAdded {
+        /// Task ID.
+        task_id: i64,
+        /// Log row ID.
+        log_id: i64,
+    },
+    /// NAS account authentication expired (`401` / `4224`).
+    AuthExpired {
+        /// Account ID.
+        nas_acc_id: i64,
+        /// Reason.
+        reason: String,
+    },
+    /// Network connectivity state changed for a task.
+    NetworkStateChanged {
+        /// Task ID.
+        task_id: i64,
+        /// `true` when online/connected.
+        online: bool,
+    },
+    /// Cloud placeholder state changed (`SHChangeNotify` / DB sync).
+    CloudPlaceholderUpdated {
+        /// Task ID.
+        task_id: i64,
+        /// Relative path.
+        rel_path: String,
+    },
+}
+
+/// Runtime run-state of a single task (`task_state.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskRunState {
+    /// Task is actively running / watching.
+    Running,
+    /// Task is paused by user.
+    Paused,
+    /// Task is stopped / removed from runtime.
+    Stopped,
+    /// Task encountered a fatal or recoverable error status.
+    Errored(TaskStatus),
+}
+
+/// Manages per-task lifecycle run states (`task_state.rs`).
+#[derive(Clone, Default)]
+pub struct TaskStateActor {
+    states: Arc<RwLock<HashMap<i64, TaskRunState>>>,
+}
+
+impl TaskStateActor {
+    /// Sets the run state for `task_id`.
+    pub async fn set_state(&self, task_id: i64, state: TaskRunState) {
+        self.states.write().await.insert(task_id, state);
+    }
+
+    /// Reads the current run state for `task_id`.
+    pub async fn get_state(&self, task_id: i64) -> Option<TaskRunState> {
+        self.states.read().await.get(&task_id).copied()
+    }
+
+    /// Removes `task_id` from the state map.
+    pub async fn remove(&self, task_id: i64) {
+        self.states.write().await.remove(&task_id);
+    }
+
+    /// Returns `true` if `task_id` is currently [`TaskRunState::Running`].
+    pub async fn is_running(&self, task_id: i64) -> bool {
+        matches!(self.get_state(task_id).await, Some(TaskRunState::Running))
+    }
+}
+
+/// Deduplicates in-flight operations per `(task_id, normalized_rel_path)` (`path_task_state.rs`, `04` §6.1).
+#[derive(Clone, Default)]
+pub struct PathTaskState {
+    inner: Arc<Mutex<PathTaskStateInner>>,
+    notify: Arc<Notify>,
+}
+
+#[derive(Default)]
+struct PathTaskStateInner {
+    active: HashSet<(i64, String)>,
+}
+
+/// RAII guard that releases an active `(task_id, rel_path)` slot when dropped.
+pub struct PathTaskGuard {
+    state: PathTaskState,
+    key: (i64, String),
+}
+
+impl Drop for PathTaskGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.inner.try_lock() {
+            guard.active.remove(&self.key);
+            self.state.notify.notify_waiters();
+        } else {
+            let state = self.state.clone();
+            let key = self.key.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    state.inner.lock().await.active.remove(&key);
+                    state.notify.notify_waiters();
+                });
+            }
+        }
+    }
+}
+
+impl PathTaskState {
+    /// Non-blocking check & acquire: returns `None` if `(task_id, rel_path)` is already active
+    /// (used by `hydration::hydrate_placeholder` to skip duplicate submissions).
+    pub async fn try_acquire(&self, task_id: i64, rel_path: &str) -> Option<PathTaskGuard> {
+        let key = (task_id, normalize_rel_path(rel_path));
+        let mut guard = self.inner.lock().await;
+        if guard.active.contains(&key) {
+            return None;
+        }
+        guard.active.insert(key.clone());
+        Some(PathTaskGuard {
+            state: self.clone(),
+            key,
+        })
+    }
+
+    /// Acquires `(task_id, rel_path)`, waiting via [`Notify`] without polling if busy.
+    pub async fn acquire_wait(&self, task_id: i64, rel_path: &str) -> PathTaskGuard {
+        let key = (task_id, normalize_rel_path(rel_path));
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut guard = self.inner.lock().await;
+                if !guard.active.contains(&key) {
+                    guard.active.insert(key.clone());
+                    return PathTaskGuard {
+                        state: self.clone(),
+                        key,
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Returns `true` if any operation is currently in flight for `(task_id, rel_path)`.
+    pub async fn is_active(&self, task_id: i64, rel_path: &str) -> bool {
+        let key = (task_id, normalize_rel_path(rel_path));
+        self.inner.lock().await.active.contains(&key)
+    }
+}
+
+/// Bounded-concurrency dispatcher combining [`PathTaskState`] and a `tokio::sync::Semaphore` (`task_dispatcher.rs`).
+#[derive(Clone)]
+pub struct TaskDispatcher {
+    semaphore: Arc<Semaphore>,
+    path_state: PathTaskState,
+    task_state: TaskStateActor,
+}
+
+impl TaskDispatcher {
+    /// Creates a [`TaskDispatcher`] permitting up to `max_concurrent` parallel file transfers.
+    pub fn new(
+        max_concurrent: usize,
+        path_state: PathTaskState,
+        task_state: TaskStateActor,
+    ) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            path_state,
+            task_state,
+        }
+    }
+
+    /// Acquires both the path lock (non-blocking or waiting) and a concurrency permit.
+    pub async fn dispatch_permit(
+        &self,
+        task_id: i64,
+        rel_path: &str,
+        dedup_skip: bool,
+    ) -> CoreResult<Option<(PathTaskGuard, SemaphorePermit<'_>)>> {
+        if matches!(
+            self.task_state.get_state(task_id).await,
+            Some(TaskRunState::Paused | TaskRunState::Stopped)
+        ) {
+            return Err(CoreError::Cancelled(format!("task {task_id} is not active")));
+        }
+
+        let path_guard = if dedup_skip {
+            match self.path_state.try_acquire(task_id, rel_path).await {
+                Some(g) => g,
+                None => return Ok(None),
+            }
+        } else {
+            self.path_state.acquire_wait(task_id, rel_path).await
+        };
+
+        let sem_permit = self
+            .semaphore
+            .acquire()
+            .await
+            .map_err(|_| CoreError::Cancelled("dispatcher semaphore closed".into()))?;
+        Ok(Some((path_guard, sem_permit)))
+    }
+}
+
+/// Per-task runtime counters tracked by [`StatusTracker`] (`04` §6.2).
+#[derive(Clone, Debug)]
+pub struct PerTaskTracker {
+    /// Current lifecycle status.
+    pub status: TaskStatus,
+    /// Items currently processing.
+    pub processing_file_count: u64,
+    /// Items completed.
+    pub completed_file_count: u64,
+    /// Bytes remaining in active queue.
+    pub processing_file_size: u64,
+    /// Bytes completed.
+    pub completed_file_size: u64,
+    /// Number of failed items in current session.
+    pub sync_error_count: u64,
+    /// Execution start time (Unix seconds).
+    pub execute_time: u64,
+}
+
+impl Default for PerTaskTracker {
+    fn default() -> Self {
+        Self {
+            status: TaskStatus::Idle,
+            processing_file_count: 0,
+            completed_file_count: 0,
+            processing_file_size: 0,
+            completed_file_size: 0,
+            sync_error_count: 0,
+            execute_time: current_unix_secs(),
+        }
+    }
+}
+
+/// Aggregator for task statuses, active transfers (`ExtendedLog`), and broadcast UI events (`status_tracker.rs`).
+#[derive(Clone)]
+pub struct StatusTracker {
+    tasks: Arc<RwLock<HashMap<i64, PerTaskTracker>>>,
+    extended_logs: Arc<RwLock<HashMap<String, ExtendedLog>>>,
+    events_tx: broadcast::Sender<EngineEvent>,
+}
+
+impl StatusTracker {
+    /// Creates a new [`StatusTracker`] with a broadcast channel of capacity `256`.
+    pub fn new() -> Self {
+        let (events_tx, _) = broadcast::channel(256);
+        Self {
+            tasks: Arc::new(RwLock::new(HashMap::new())),
+            extended_logs: Arc::new(RwLock::new(HashMap::new())),
+            events_tx,
+        }
+    }
+
+    /// Subscribes to [`EngineEvent`] notifications.
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Emits an arbitrary [`EngineEvent`] (e.g. `LogAdded`, `AuthExpired`).
+    pub fn emit(&self, event: EngineEvent) {
+        let _ = self.events_tx.send(event);
+    }
+
+    /// `InitTaskStatus` (`04` §6.2).
+    pub async fn init_task_status(&self, task_id: i64, status: TaskStatus) {
+        let mut map = self.tasks.write().await;
+        map.insert(
+            task_id,
+            PerTaskTracker {
+                status,
+                execute_time: current_unix_secs(),
+                ..PerTaskTracker::default()
+            },
+        );
+        drop(map);
+        self.broadcast_status_change(task_id, status).await;
+    }
+
+    /// `SetStatus` (`04` §6.2).
+    pub async fn set_task_status(&self, task_id: i64, status: TaskStatus) {
+        {
+            let mut map = self.tasks.write().await;
+            let entry = map.entry(task_id).or_default();
+            entry.status = status;
+        }
+        self.broadcast_status_change(task_id, status).await;
+    }
+
+    /// `IncrementStatus`: increments active processing item & byte counters.
+    pub async fn increment_processing(&self, task_id: i64, file_bytes: u64) {
+        let mut map = self.tasks.write().await;
+        let entry = map.entry(task_id).or_default();
+        entry.processing_file_count = entry.processing_file_count.saturating_add(1);
+        entry.processing_file_size = entry.processing_file_size.saturating_add(file_bytes);
+        if matches!(entry.status, TaskStatus::Idle | TaskStatus::Completed) {
+            entry.status = TaskStatus::Syncing;
+        }
+    }
+
+    /// `DecrementStatus`: moves an item from processing to completed (or records an error).
+    pub async fn complete_item(&self, task_id: i64, file_bytes: u64, success: bool) {
+        let new_status = {
+            let mut map = self.tasks.write().await;
+            let entry = map.entry(task_id).or_default();
+            entry.processing_file_count = entry.processing_file_count.saturating_sub(1);
+            entry.processing_file_size = entry.processing_file_size.saturating_sub(file_bytes);
+            if success {
+                entry.completed_file_count = entry.completed_file_count.saturating_add(1);
+                entry.completed_file_size = entry.completed_file_size.saturating_add(file_bytes);
+            } else {
+                entry.sync_error_count = entry.sync_error_count.saturating_add(1);
+            }
+            if entry.processing_file_count == 0 && entry.status == TaskStatus::Syncing {
+                entry.status = if entry.sync_error_count > 0 {
+                    TaskStatus::SegmentCompleted
+                } else {
+                    TaskStatus::Completed
+                };
+            }
+            entry.status
+        };
+        self.broadcast_status_change(task_id, new_status).await;
+    }
+
+    /// `RemoveTaskStatus` (`04` §6.2).
+    pub async fn remove_task_status(&self, task_id: i64) {
+        self.tasks.write().await.remove(&task_id);
+        let summary = self.global_status().await;
+        let _ = self.events_tx.send(EngineEvent::GlobalStatusUpdated {
+            total_status: SyncTotalStatus::from_global_status(&summary),
+            summary,
+        });
+    }
+
+    /// `ClearTask`: resets counters for `task_id` while retaining its entry.
+    pub async fn clear_task(&self, task_id: i64) {
+        let mut map = self.tasks.write().await;
+        if let Some(entry) = map.get_mut(&task_id) {
+            *entry = PerTaskTracker::default();
+        }
+    }
+
+    /// Updates or inserts an active-transfer [`ExtendedLog`] entry and emits [`EngineEvent::Progress`].
+    pub async fn upsert_extended_log(&self, key: impl Into<String>, entry: ExtendedLog) {
+        let key = key.into();
+        let list = {
+            let mut map = self.extended_logs.write().await;
+            if entry.status == 2 {
+                map.insert(key, entry);
+            } else {
+                map.remove(&key);
+            }
+            map.values().cloned().collect::<Vec<_>>()
+        };
+        let _ = self
+            .events_tx
+            .send(EngineEvent::Progress { extended_logs: list });
+    }
+
+    /// Returns all currently active [`ExtendedLog`] transfers (`get_extended_logs`).
+    pub async fn get_extended_logs(&self) -> Vec<ExtendedLog> {
+        self.extended_logs.read().await.values().cloned().collect()
+    }
+
+    /// Computes per-task [`GlobalTasksStatus`] (`get_task_status_summary`, `01` §2.7).
+    pub async fn task_summary(&self, task_id: i64) -> GlobalTasksStatus {
+        let map = self.tasks.read().await;
+        match map.get(&task_id) {
+            Some(t) => aggregate_single(t),
+            None => GlobalTasksStatus {
+                time: current_unix_secs(),
+                ..GlobalTasksStatus::default()
+            },
+        }
+    }
+
+    /// Computes global [`GlobalTasksStatus`] across all tracked tasks (`01` §2.7 & §4.2).
+    pub async fn global_status(&self) -> GlobalTasksStatus {
+        let map = self.tasks.read().await;
+        let mut out = GlobalTasksStatus {
+            task_count: map.len() as u64,
+            time: current_unix_secs(),
+            ..GlobalTasksStatus::default()
+        };
+        for t in map.values() {
+            accumulate_task(&mut out, t);
+        }
+        out
+    }
+
+    /// Computes the 11-step priority [`SyncTotalStatus`] (`0..=9`).
+    pub async fn sync_total_status(&self) -> SyncTotalStatus {
+        let summary = self.global_status().await;
+        SyncTotalStatus::from_global_status(&summary)
+    }
+
+    /// Convenience helper sampling live [`TrafficStat`] from a [`TrafficMeter`].
+    pub async fn traffic(&self, meter: &TrafficMeter) -> TrafficStat {
+        meter.sample().await
+    }
+
+    async fn broadcast_status_change(&self, task_id: i64, status: TaskStatus) {
+        let _ = self
+            .events_tx
+            .send(EngineEvent::TaskStatusChanged { task_id, status });
+        let summary = self.global_status().await;
+        let _ = self.events_tx.send(EngineEvent::GlobalStatusUpdated {
+            total_status: SyncTotalStatus::from_global_status(&summary),
+            summary,
+        });
+    }
+}
+
+impl Default for StatusTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn aggregate_single(t: &PerTaskTracker) -> GlobalTasksStatus {
+    let mut out = GlobalTasksStatus {
+        task_count: 1,
+        time: t.execute_time,
+        ..GlobalTasksStatus::default()
+    };
+    accumulate_task(&mut out, t);
+    out
+}
+
+fn accumulate_task(out: &mut GlobalTasksStatus, t: &PerTaskTracker) {
+    out.processing_file_count += t.processing_file_count;
+    out.completed_file_count += t.completed_file_count;
+    out.processing_file_size += t.processing_file_size;
+    out.completed_file_size += t.completed_file_size;
+    out.sync_error_count += t.sync_error_count;
+
+    match t.status {
+        TaskStatus::Init => {
+            out.connecting_count += 1;
+            out.execute_count += 1;
+        }
+        TaskStatus::Syncing => {
+            out.processing_count += 1;
+            out.execute_count += 1;
+        }
+        TaskStatus::Paused => {
+            out.paused_count += 1;
+        }
+        TaskStatus::Completed | TaskStatus::Idle | TaskStatus::SegmentCompleted => {
+            out.completed_count += 1;
+            out.execute_count += 1;
+        }
+        TaskStatus::AccountError | TaskStatus::SecurityCodeError => {
+            out.account_exception_count += 1;
+            out.execute_count += 1;
+        }
+        TaskStatus::NasNoPerm => {
+            out.permission_exception_count += 1;
+            out.execute_count += 1;
+        }
+        TaskStatus::Failed
+        | TaskStatus::FailedLocalDir
+        | TaskStatus::FailedNasDir
+        | TaskStatus::VersionIncorrect
+        | TaskStatus::NasNoAclSupport
+        | TaskStatus::NasFileNotExists => {
+            out.task_exception_count += 1;
+            out.execute_count += 1;
+        }
+        TaskStatus::Error => {
+            out.sync_failed_count += 1;
+            out.execute_count += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3-way diff planner (`base_versions` + local + remote)
+// ---------------------------------------------------------------------------
+
+/// Observed local file/directory metadata for 3-way diffing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalEntryMeta {
+    /// `true` if directory.
+    pub is_dir: bool,
+    /// Size in bytes (`0` for directories).
+    pub size: u64,
+    /// Modification timestamp (Unix seconds).
+    pub mtime_secs: u64,
+    /// Whether this local file is an unhydrated Cloud Files placeholder.
+    pub is_dehydrated_placeholder: bool,
+}
+
+/// Observed remote NAS file/directory metadata for 3-way diffing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteEntryMeta {
+    /// `true` if directory.
+    pub is_dir: bool,
+    /// Size in bytes (`0` for directories).
+    pub size: u64,
+    /// Modification timestamp (Unix seconds).
+    pub mtime_secs: u64,
+    /// Optional server version.
+    pub version: Option<i64>,
+    /// Tombstone flag.
+    pub deleted: bool,
+}
+
+/// Planned action produced by [`three_way_diff`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreeWayAction {
+    /// Everything matches; no transfer needed.
+    Noop,
+    /// Ensure directory exists on both sides.
+    EnsureDir,
+    /// Upload local file to NAS.
+    Upload,
+    /// Download remote file to local disk (or create placeholder if `open_cloud`).
+    Download,
+    /// Delete local file/placeholder because remote was deleted.
+    DeleteLocal,
+    /// Delete remote file because local was deleted.
+    DeleteRemote,
+    /// Both local and remote diverged since `base_version`; keep local conflict copy and download remote.
+    ConflictKeepBoth,
+}
+
+/// Computes the 3-way diff decision from `(base, local, remote)` and [`SyncMode`].
+pub fn three_way_diff(
+    base: Option<&BaseVersionRecord>,
+    local: Option<&LocalEntryMeta>,
+    remote: Option<&RemoteEntryMeta>,
+    mode: SyncMode,
+    modify_missing_as_create: bool,
+) -> ThreeWayAction {
+    let remote_active = remote.filter(|r| !r.deleted);
+
+    match (base, local, remote_active) {
+        // Neither exists.
+        (_, None, None) => ThreeWayAction::Noop,
+
+        // Only local exists.
+        (None, Some(loc), None) => match mode {
+            SyncMode::DownloadOnly => ThreeWayAction::Noop,
+            SyncMode::UploadOnly | SyncMode::Bisynchronous => {
+                if loc.is_dir {
+                    ThreeWayAction::EnsureDir
+                } else {
+                    ThreeWayAction::Upload
+                }
+            }
+        },
+
+        // Only remote exists.
+        (None, None, Some(rem)) => match mode {
+            SyncMode::UploadOnly => ThreeWayAction::Noop,
+            SyncMode::DownloadOnly | SyncMode::Bisynchronous => {
+                if rem.is_dir {
+                    ThreeWayAction::EnsureDir
+                } else {
+                    ThreeWayAction::Download
+                }
+            }
+        },
+
+        // Base existed, local disappeared, remote still exists.
+        (Some(b), None, Some(rem)) => match mode {
+            SyncMode::DownloadOnly => {
+                if rem.is_dir {
+                    ThreeWayAction::EnsureDir
+                } else {
+                    ThreeWayAction::Download
+                }
+            }
+            SyncMode::UploadOnly => ThreeWayAction::Noop, // uploadonly deletes on PC do not delete NAS (`01` §4.1)
+            SyncMode::Bisynchronous => {
+                let remote_changed = rem
+                    .version
+                    .map(|v| v > b.server_version)
+                    .unwrap_or(false);
+                if remote_changed && modify_missing_as_create {
+                    ThreeWayAction::Download
+                } else {
+                    ThreeWayAction::DeleteRemote
+                }
+            }
+        },
+
+        // Base existed, remote disappeared, local still exists.
+        (Some(_), Some(_), None) => match mode {
+            SyncMode::UploadOnly => ThreeWayAction::Upload,
+            SyncMode::DownloadOnly => ThreeWayAction::Noop, // downloadonly deletes on NAS do not delete PC (`01` §4.1)
+            SyncMode::Bisynchronous => ThreeWayAction::DeleteLocal,
+        },
+
+        // Both local and remote exist.
+        (maybe_base, Some(loc), Some(rem)) => {
+            if loc.is_dir && rem.is_dir {
+                return ThreeWayAction::Noop;
+            }
+            if loc.is_dir != rem.is_dir {
+                return match mode {
+                    SyncMode::UploadOnly => ThreeWayAction::Upload,
+                    SyncMode::DownloadOnly => ThreeWayAction::Download,
+                    SyncMode::Bisynchronous => ThreeWayAction::ConflictKeepBoth,
+                };
+            }
+
+            let local_matches_remote = loc.size == rem.size && loc.mtime_secs == rem.mtime_secs;
+            if local_matches_remote {
+                return ThreeWayAction::Noop;
+            }
+
+            if let Some(b) = maybe_base {
+                let local_changed = b.local_size != Some(loc.size as i64)
+                    || b.local_mtime != Some(loc.mtime_secs as i64);
+                let remote_changed = rem
+                    .version
+                    .map(|v| v > b.server_version)
+                    .unwrap_or(b.local_mtime != Some(rem.mtime_secs as i64));
+
+                match (local_changed, remote_changed, mode) {
+                    (false, false, _) => ThreeWayAction::Noop,
+                    (true, false, SyncMode::DownloadOnly) => ThreeWayAction::Noop,
+                    (true, false, _) => {
+                        if loc.is_dehydrated_placeholder {
+                            ThreeWayAction::Noop
+                        } else {
+                            ThreeWayAction::Upload
+                        }
+                    }
+                    (false, true, SyncMode::UploadOnly) => ThreeWayAction::Noop,
+                    (false, true, _) => ThreeWayAction::Download,
+                    (true, true, SyncMode::UploadOnly) => ThreeWayAction::Upload,
+                    (true, true, SyncMode::DownloadOnly) => ThreeWayAction::Download,
+                    (true, true, SyncMode::Bisynchronous) => {
+                        if loc.is_dehydrated_placeholder {
+                            ThreeWayAction::Download
+                        } else {
+                            ThreeWayAction::ConflictKeepBoth
+                        }
+                    }
+                }
+            } else {
+                // No prior base version: choose by mode or newer mtime in bisync.
+                match mode {
+                    SyncMode::UploadOnly => ThreeWayAction::Upload,
+                    SyncMode::DownloadOnly => ThreeWayAction::Download,
+                    SyncMode::Bisynchronous => {
+                        if loc.is_dehydrated_placeholder || rem.mtime_secs > loc.mtime_secs {
+                            ThreeWayAction::Download
+                        } else if loc.mtime_secs > rem.mtime_secs {
+                            ThreeWayAction::Upload
+                        } else {
+                            ThreeWayAction::ConflictKeepBoth
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Event-triggered exponential backoff scheduler for network recovery (`network_recovery.rs`).
+///
+/// Completely dormant when healthy (no background polling loop).
+#[derive(Clone)]
+pub struct NetworkRecovery {
+    min_delay: Duration,
+    max_delay: Duration,
+    wake_now: Arc<Notify>,
+}
+
+impl Default for NetworkRecovery {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(2), Duration::from_secs(120))
+    }
+}
+
+impl NetworkRecovery {
+    /// Creates a [`NetworkRecovery`] backoff controller.
+    pub fn new(min_delay: Duration, max_delay: Duration) -> Self {
+        Self {
+            min_delay,
+            max_delay,
+            wake_now: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Wakes any sleeping recovery attempt immediately (e.g. on `renew_task` / `network_restart`).
+    pub fn trigger_now(&self) {
+        self.wake_now.notify_waiters();
+    }
+
+    /// Sleeps for the backoff duration corresponding to `attempt` (`0`-based), returning `true`
+    /// if woken early by [`Self::trigger_now`].
+    pub async fn wait_backoff(&self, attempt: u32) -> bool {
+        let shift = attempt.min(10);
+        let delay = self
+            .min_delay
+            .saturating_mul(1u32 << shift)
+            .min(self.max_delay);
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => false,
+            _ = self.wake_now.notified() => true,
+        }
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}

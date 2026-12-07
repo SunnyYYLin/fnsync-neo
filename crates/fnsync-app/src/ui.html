@@ -1,0 +1,893 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>FnSync ARM64 — Dashboard</title>
+<style>
+  :root {
+    --bg: #0f1218;
+    --bg-elev: #171c26;
+    --bg-card: #1d2330;
+    --bg-input: #131720;
+    --border: #2a3244;
+    --text: #e6ebf5;
+    --muted: #8f9bb3;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --radius: 10px;
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+  html[data-theme="light"] {
+    --bg: #f3f5f9;
+    --bg-elev: #ffffff;
+    --bg-card: #ffffff;
+    --bg-input: #f8fafc;
+    --border: #dce2ec;
+    --text: #111827;
+    --muted: #64748b;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --ok: #16a34a;
+    --warn: #d97706;
+    --err: #dc2626;
+    --shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  .layout { display: grid; grid-template-columns: 230px 1fr; min-height: 100vh; }
+  aside {
+    background: var(--bg-elev);
+    border-right: 1px solid var(--border);
+    padding: 18px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 4px 6px; font-weight: 700; font-size: 16px; }
+  .brand-dot { width: 11px; height: 11px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
+  .brand-dot.syncing { background: var(--accent); box-shadow: 0 0 0 4px rgba(59,130,246,.22); }
+  .brand-dot.paused { background: var(--warn); }
+  .brand-dot.error { background: var(--err); }
+  nav { display: flex; flex-direction: column; gap: 4px; }
+  nav button {
+    all: unset;
+    cursor: pointer;
+    padding: 9px 12px;
+    border-radius: 8px;
+    font-size: 14px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  nav button:hover { background: rgba(128,128,128,.1); color: var(--text); }
+  nav button.active { background: var(--accent); color: #fff; font-weight: 600; }
+  .status-box {
+    margin-top: auto;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .status-box strong { color: var(--text); display: block; margin-bottom: 6px; font-size: 13px; }
+  main { padding: 24px 28px; max-width: 1180px; width: 100%; margin: 0 auto; }
+  header.topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  h1 { margin: 0; font-size: 21px; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button.btn, .btn {
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text);
+    padding: 7px 13px;
+    border-radius: 8px;
+    font-size: 13px;
+    cursor: pointer;
+    font-weight: 500;
+  }
+  button.btn:hover { border-color: var(--accent); }
+  button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.btn.primary:hover { background: var(--accent-hover); }
+  button.btn.danger { color: var(--err); border-color: rgba(239,68,68,.4); }
+  button.btn:disabled { opacity: .5; cursor: not-allowed; }
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+    margin-bottom: 16px;
+  }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: rgba(128,128,128,.16);
+  }
+  .badge.ok { color: var(--ok); background: rgba(34,197,94,.14); }
+  .badge.warn { color: var(--warn); background: rgba(245,158,11,.14); }
+  .badge.err { color: var(--err); background: rgba(239,68,68,.14); }
+  .badge.info { color: var(--accent); background: rgba(59,130,246,.14); }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+  input, select, textarea {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text);
+    font-size: 13px;
+  }
+  .field { margin-bottom: 12px; }
+  .row { display: flex; gap: 10px; align-items: center; }
+  .row > * { flex: 1; }
+  .checkbox-row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 13px; cursor: pointer; }
+  .checkbox-row input { width: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .hidden { display: none !important; }
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--accent);
+    padding: 10px 14px;
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+    font-size: 13px;
+    z-index: 100;
+    max-width: 380px;
+  }
+  .toast.err { border-left-color: var(--err); }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 90;
+  }
+  .modal {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    width: 100%;
+    max-width: 680px;
+    max-height: 90vh;
+    overflow: auto;
+    padding: 20px;
+    box-shadow: var(--shadow);
+  }
+  .browser-list {
+    max-height: 210px;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-input);
+    padding: 4px;
+  }
+  .browser-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .browser-item:hover { background: rgba(59,130,246,.14); }
+  pre.logbox {
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    font-size: 12px;
+    max-height: 220px;
+    overflow: auto;
+    white-space: pre-wrap;
+    margin: 0;
+  }
+  @media (max-width: 780px) {
+    .layout { grid-template-columns: 1fr; }
+    aside { border-right: none; border-bottom: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside>
+    <div class="brand">
+      <span id="statusDot" class="brand-dot"></span>
+      <span>FnSync ARM64</span>
+    </div>
+    <nav>
+      <button class="active" data-tab="tasks" onclick="switchTab('tasks')">Sync Tasks <span id="navTaskCount" class="badge">0</span></button>
+      <button data-tab="accounts" onclick="switchTab('accounts')">NAS Accounts <span id="navAccCount" class="badge">0</span></button>
+      <button data-tab="logs" onclick="switchTab('logs')">Activity Logs</button>
+      <button data-tab="settings" onclick="switchTab('settings')">Settings</button>
+    </nav>
+    <div class="status-box">
+      <strong id="sideStatus">Connecting...</strong>
+      <div>UP: <span id="speedTx">0 B/s</span></div>
+      <div>DOWN: <span id="speedRx">0 B/s</span></div>
+      <div id="isolatedFlag" class="muted" style="margin-top:6px;"></div>
+    </div>
+  </aside>
+
+  <main>
+    <header class="topbar">
+      <h1 id="pageTitle">Sync Tasks</h1>
+      <div class="actions">
+        <button class="btn" onclick="toggleTheme()">Theme</button>
+        <button class="btn" id="btnPauseAll" onclick="pauseAll()">Pause All</button>
+        <button class="btn" id="btnResumeAll" onclick="resumeAll()">Resume All</button>
+        <button class="btn primary" onclick="openTaskModal()">+ New Sync Task</button>
+      </div>
+    </header>
+
+    <section id="tab-tasks">
+      <div id="activeTransfersCard" class="card hidden">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <strong>Active Transfers</strong>
+          <span id="activeCount" class="badge info">0</span>
+        </div>
+        <div id="activeTransfersList"></div>
+      </div>
+      <div id="tasksContainer"></div>
+    </section>
+
+    <section id="tab-accounts" class="hidden">
+      <div class="grid-2">
+        <div class="card">
+          <h3 style="margin-top:0;">Direct-IP / EasyTier NAS Login</h3>
+          <form onsubmit="submitLogin(event)">
+            <div class="field">
+              <label>NAS IP / Hostname (e.g. 10.144.0.10:5667 or 192.168.1.50)</label>
+              <input id="loginAddress" required placeholder="10.x.x.x:5667" />
+            </div>
+            <div class="row">
+              <div class="field">
+                <label>Connection Type</label>
+                <select id="loginConnType">
+                  <option value="ip">Direct IP (LAN / EasyTier)</option>
+                  <option value="host">Hostname / Domain</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Username</label>
+                <input id="loginUser" required placeholder="admin" />
+              </div>
+            </div>
+            <div class="field">
+              <label>Password</label>
+              <input id="loginPass" type="password" required />
+            </div>
+            <label class="checkbox-row"><input id="loginTls" type="checkbox" checked /> Use HTTPS / WSS (port 5667)</label>
+            <label class="checkbox-row"><input id="loginInsecure" type="checkbox" checked /> Accept self-signed LAN/EasyTier TLS certs</label>
+            <button id="loginBtn" class="btn primary" type="submit">Connect &amp; Sign In</button>
+          </form>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0;">Connected NAS Devices</h3>
+          <div id="accountsList"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-logs" class="hidden">
+      <div class="card">
+        <div class="row" style="margin-bottom:12px;">
+          <input id="logKeyword" placeholder="Search filename or path..." oninput="debounceLogs()" />
+          <select id="logStatus" onchange="loadLogs(1)">
+            <option value="">All Status</option>
+            <option value="1">Succeeded</option>
+            <option value="0">Failed</option>
+          </select>
+          <button class="btn" onclick="loadLogs(1)">Refresh</button>
+          <button class="btn danger" onclick="clearLogs()">Clear Logs</button>
+        </div>
+        <table>
+          <thead>
+            <tr><th>Time</th><th>Task</th><th>Action</th><th>Path</th><th>Status</th></tr>
+          </thead>
+          <tbody id="logsBody"></tbody>
+        </table>
+        <div class="row" style="margin-top:12px;justify-content:space-between;">
+          <span id="logsTotal" class="muted">0 records</span>
+          <div class="actions">
+            <button class="btn" onclick="prevLogPage()">Prev</button>
+            <span id="logsPageLabel" class="muted">Page 1</span>
+            <button class="btn" onclick="nextLogPage()">Next</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-settings" class="hidden">
+      <div class="card">
+        <h3 style="margin-top:0;">Power, Bandwidth &amp; System Settings</h3>
+        <div class="grid-2">
+          <div class="field">
+            <label>Global Upload Limit (KB/s, -1 = unlimited)</label>
+            <input id="setUploadLimit" type="number" min="-1" />
+          </div>
+          <div class="field">
+            <label>Global Download Limit (KB/s, -1 = unlimited)</label>
+            <input id="setDownloadLimit" type="number" min="-1" />
+          </div>
+          <div class="field">
+            <label>Log Retention Days (0 = unlimited)</label>
+            <input id="setLogDays" type="number" min="0" />
+          </div>
+          <div class="field">
+            <label>Log Retention Max Rows (0 = unlimited)</label>
+            <input id="setLogRows" type="number" min="0" />
+          </div>
+        </div>
+        <label class="checkbox-row"><input id="setAutostart" type="checkbox" /> Start automatically on Windows sign-in</label>
+        <label class="checkbox-row"><input id="setUseTls" type="checkbox" checked /> Prefer HTTPS / WSS for NAS RPC</label>
+        <label class="checkbox-row"><input id="setInsecureTls" type="checkbox" checked /> Allow self-signed TLS certificates</label>
+        <div class="actions" style="margin-top:10px;">
+          <button class="btn primary" onclick="saveSettings()">Save Settings</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0;">Runtime Diagnostics</h3>
+        <div id="diagMeta" class="muted" style="margin-bottom:8px;"></div>
+        <pre id="runtimeLogs" class="logbox"></pre>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="taskModal" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="row" style="justify-content:space-between;margin-bottom:12px;">
+      <h3 id="taskModalTitle" style="margin:0;">New Sync Task</h3>
+      <button class="btn" onclick="closeTaskModal()">Close</button>
+    </div>
+    <form onsubmit="submitTask(event)">
+      <input type="hidden" id="editTaskId" />
+      <div class="row">
+        <div class="field">
+          <label>Task Name</label>
+          <input id="taskName" required placeholder="Work Docs" />
+        </div>
+        <div class="field">
+          <label>NAS Account</label>
+          <select id="taskAccId" required onchange="onTaskAccountChange()"></select>
+        </div>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label>Sync Mode</label>
+          <select id="taskMode" onchange="onSyncModeChange()">
+            <option value="bisynchronous">Two-Way Sync (Bisynchronous)</option>
+            <option value="downloadonly">Download Only (NAS -&gt; PC)</option>
+            <option value="uploadonly">Upload Only (PC -&gt; NAS)</option>
+          </select>
+        </div>
+        <div class="field" style="padding-top:18px;">
+          <label class="checkbox-row"><input id="taskOpenCloud" type="checkbox" checked /> On-Demand Cloud Files (CFAPI)</label>
+        </div>
+      </div>
+
+      <div id="taskPathsSection">
+        <div class="field">
+          <label>NAS Folder Path</label>
+          <div class="row">
+            <input id="taskNasPath" required placeholder="/vol1/1000/Sync" />
+            <button type="button" class="btn" style="flex:0 0 auto;" onclick="browseNas('/')">Browse NAS</button>
+          </div>
+          <div id="nasBrowser" class="browser-list hidden" style="margin-top:6px;"></div>
+        </div>
+        <div class="field">
+          <label>Local PC Folder Path</label>
+          <div class="row">
+            <input id="taskPcPath" required placeholder="C:\Users\Sunny\FnSync" />
+            <button type="button" class="btn" style="flex:0 0 auto;" onclick="browseLocal('')">Browse PC</button>
+          </div>
+          <div id="localBrowser" class="browser-list hidden" style="margin-top:6px;"></div>
+        </div>
+      </div>
+
+      <div class="card" style="padding:12px;margin-bottom:12px;">
+        <strong style="font-size:13px;">Filter Rules &amp; Selective Sync</strong>
+        <label class="checkbox-row" style="margin-top:8px;"><input id="ruleDotfiles" type="checkbox" checked /> Ignore dotfiles (.*) </label>
+        <div class="row">
+          <div class="field">
+            <label class="checkbox-row" style="margin-bottom:4px;"><input id="ruleExtEnabled" type="checkbox" checked /> Ignore extensions (comma-separated)</label>
+            <input id="ruleExts" value="lnk,pst,swp" />
+          </div>
+        </div>
+        <div class="row">
+          <div class="field">
+            <label class="checkbox-row" style="margin-bottom:4px;"><input id="ruleMinEnabled" type="checkbox" /> Min size (bytes)</label>
+            <input id="ruleMinSize" type="number" value="10240" min="0" />
+          </div>
+          <div class="field">
+            <label class="checkbox-row" style="margin-bottom:4px;"><input id="ruleMaxEnabled" type="checkbox" /> Max size (bytes)</label>
+            <input id="ruleMaxSize" type="number" value="10737418240" min="0" />
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:0;">
+          <label>Excluded Subfolders (one relative path per line, e.g. <code>cache/tmp</code>)</label>
+          <textarea id="taskExcludedFolders" rows="2" placeholder="node_modules&#10;archive/old"></textarea>
+        </div>
+      </div>
+
+      <div class="actions" style="justify-content:flex-end;">
+        <button type="button" class="btn" onclick="closeTaskModal()">Cancel</button>
+        <button type="submit" class="btn primary">Save Task</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+let state = { accounts: [], tasks: [], status: null, logPage: 1, logTimer: null, currentTab: 'tasks' };
+
+const TASK_STATUS_LABELS = {
+  1: ['Connecting', 'info'], 2: ['Syncing', 'info'], 3: ['Paused', 'warn'],
+  4: ['Completed', 'ok'], 5: ['Failed', 'err'], 6: ['Partial', 'warn'],
+  7: ['Error', 'err'], 8: ['Idle', 'ok'], 9: ['Auth Error', 'err'],
+  10: ['Local Dir Error', 'err'], 11: ['NAS Dir Error', 'err'], 12: ['Version Mismatch', 'err'],
+  14: ['No ACL Support', 'err'], 15: ['No Permission', 'err'], 16: ['NAS Path Missing', 'err']
+};
+const ACTION_LABELS = { 1:'Upload', 2:'Download', 3:'Delete', 4:'Rename', 5:'Exception', 6:'Meta', 7:'Move' };
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtBytes(n) {
+  n = Number(n || 0);
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n/1024).toFixed(1) + ' KB';
+  if (n < 1073741824) return (n/1048576).toFixed(1) + ' MB';
+  return (n/1073741824).toFixed(2) + ' GB';
+}
+function toast(msg, isErr) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast' + (isErr ? ' err' : '');
+  setTimeout(() => el.classList.add('hidden'), 3800);
+}
+async function api(url, opts) {
+  const res = await fetch(url, Object.assign({ headers: { 'Content-Type': 'application/json' } }, opts || {}));
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || data.error || ('HTTP ' + res.status));
+  return data;
+}
+function toggleTheme() {
+  const html = document.documentElement;
+  const next = html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+  html.setAttribute('data-theme', next);
+  localStorage.setItem('fnsync_theme', next);
+  api('/api/settings', { method: 'PUT', body: JSON.stringify({ theme: next }) }).catch(() => {});
+}
+function switchTab(tab) {
+  state.currentTab = tab;
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  ['tasks','accounts','logs','settings'].forEach(t => {
+    document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
+  });
+  const titles = { tasks:'Sync Tasks', accounts:'NAS Accounts', logs:'Activity Logs', settings:'Settings' };
+  document.getElementById('pageTitle').textContent = titles[tab] || 'FnSync';
+  if (tab === 'logs') loadLogs(1);
+  if (tab === 'settings') loadSettings();
+}
+function updateStatusUI(snap) {
+  if (!snap) return;
+  state.status = snap;
+  document.getElementById('sideStatus').textContent = snap.total_status_label || 'Idle';
+  if (snap.traffic) {
+    document.getElementById('speedTx').textContent = fmtBytes(snap.traffic.tx) + '/s';
+    document.getElementById('speedRx').textContent = fmtBytes(snap.traffic.rx) + '/s';
+  }
+  const dot = document.getElementById('statusDot');
+  dot.className = 'brand-dot';
+  if (snap.total_status === 1 || snap.total_status === 8) dot.classList.add('syncing');
+  else if (snap.total_status === 3) dot.classList.add('paused');
+  else if ([5,6,7,9].includes(snap.total_status)) dot.classList.add('error');
+
+  const ext = snap.extended_logs || [];
+  const card = document.getElementById('activeTransfersCard');
+  card.classList.toggle('hidden', ext.length === 0);
+  document.getElementById('activeCount').textContent = String(ext.length);
+  document.getElementById('activeTransfersList').innerHTML = ext.map(item =>
+    `<div class="row" style="justify-content:space-between;padding:4px 0;">
+       <span>${esc(item.name)} <span class="muted">${esc(item.path)}</span></span>
+       <span class="badge info">${Math.round((item.progress || 0)*100)}%</span>
+     </div>`
+  ).join('');
+}
+async function refreshAll() {
+  const [accounts, tasks, status] = await Promise.all([
+    api('/api/accounts'),
+    api('/api/tasks'),
+    api('/api/status')
+  ]);
+  state.accounts = accounts;
+  state.tasks = tasks;
+  renderAccounts();
+  renderTasks();
+  updateStatusUI(status);
+}
+function renderAccounts() {
+  document.getElementById('navAccCount').textContent = String(state.accounts.length);
+  const el = document.getElementById('accountsList');
+  if (!state.accounts.length) {
+    el.innerHTML = '<div class="muted">No NAS accounts connected yet. Use the Direct-IP login form.</div>';
+    return;
+  }
+  el.innerHTML = state.accounts.map(a => `
+    <div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:8px;">
+      <div class="row" style="justify-content:space-between;">
+        <strong>${esc(a.nas_name)} (${esc(a.username)})</strong>
+        <span class="badge ok">${esc(a.conn_type.toUpperCase())}</span>
+      </div>
+      <div class="muted" style="margin:4px 0 8px;">${esc(a.address)} &middot; fnOS ${esc(a.fnos_version || '—')} &middot; uid ${a.uid}</div>
+      <button class="btn danger" onclick="logoutAccount(${a.id})">Disconnect / Remove</button>
+    </div>
+  `).join('');
+}
+function renderTasks() {
+  document.getElementById('navTaskCount').textContent = String(state.tasks.length);
+  const el = document.getElementById('tasksContainer');
+  if (!state.tasks.length) {
+    el.innerHTML = `<div class="card"><strong>No sync tasks yet</strong><p class="muted">Connect a NAS account first, then click "+ New Sync Task".</p></div>`;
+    return;
+  }
+  el.innerHTML = state.tasks.map(t => {
+    const [label, cls] = TASK_STATUS_LABELS[t.status] || ['Status ' + t.status, 'info'];
+    const isPaused = t.status === 3;
+    return `
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+        <div>
+          <strong style="font-size:15px;">${esc(t.name)}</strong>
+          <span class="badge ${cls}" style="margin-left:8px;">${esc(label)}</span>
+          <span class="badge" style="margin-left:4px;">${esc(t.mode)}</span>
+          ${t.open_cloud ? '<span class="badge info" style="margin-left:4px;">Cloud Files</span>' : ''}
+        </div>
+        <div class="actions">
+          ${isPaused
+            ? `<button class="btn primary" onclick="taskAction(${t.id}, 'resume')">Resume</button>`
+            : `<button class="btn" onclick="taskAction(${t.id}, 'pause')">Pause</button>`}
+          <button class="btn" onclick="taskAction(${t.id}, 'reload')">Sync Now</button>
+          <button class="btn" onclick="openEditTaskModal(${t.id})">Edit</button>
+          <button class="btn danger" onclick="deleteTask(${t.id})">Delete</button>
+        </div>
+      </div>
+      <div class="muted">NAS: <code>${esc(t.nas_path)}</code> (${esc(t.address)}) &rarr; PC: <code>${esc(t.pc_path)}</code></div>
+      <div class="muted" style="margin-top:6px;">Completed: ${t.completed_file_count} files (${fmtBytes(t.completed_file_size)}) &middot; Active: ${t.processing_file_count}</div>
+    </div>`;
+  }).join('');
+}
+async function submitLogin(e) {
+  e.preventDefault();
+  const btn = document.getElementById('loginBtn');
+  btn.disabled = true;
+  try {
+    await api('/api/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        address: document.getElementById('loginAddress').value.trim(),
+        conn_type: document.getElementById('loginConnType').value,
+        username: document.getElementById('loginUser').value.trim(),
+        password: document.getElementById('loginPass').value,
+        use_tls: document.getElementById('loginTls').checked,
+        danger_accept_invalid_certs: document.getElementById('loginInsecure').checked
+      })
+    });
+    document.getElementById('loginPass').value = '';
+    toast('NAS account connected');
+    await refreshAll();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+async function logoutAccount(id) {
+  try {
+    await api('/api/logout', { method: 'POST', body: JSON.stringify({ nas_acc_id: id, force: false }) });
+    toast('Account removed');
+    await refreshAll();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+async function taskAction(id, action) {
+  try {
+    await api(`/api/tasks/${id}/${action}`, { method: 'POST' });
+    await refreshAll();
+  } catch (err) { toast(err.message, true); }
+}
+async function deleteTask(id) {
+  if (!confirm('Delete this sync task?')) return;
+  try {
+    await api(`/api/tasks/${id}`, { method: 'DELETE' });
+    toast('Task deleted');
+    await refreshAll();
+  } catch (err) { toast(err.message, true); }
+}
+async function pauseAll() { await api('/api/tasks/pause-all', { method:'POST' }); await refreshAll(); }
+async function resumeAll() { await api('/api/tasks/resume-all', { method:'POST' }); await refreshAll(); }
+
+function populateAccountSelect(selectedId) {
+  const sel = document.getElementById('taskAccId');
+  sel.innerHTML = state.accounts.map(a => `<option value="${a.id}">${esc(a.nas_name)} (${esc(a.address)})</option>`).join('');
+  if (selectedId) sel.value = String(selectedId);
+}
+function onSyncModeChange() {
+  const mode = document.getElementById('taskMode').value;
+  const oc = document.getElementById('taskOpenCloud');
+  if (mode !== 'bisynchronous') {
+    oc.checked = false;
+    oc.disabled = true;
+  } else {
+    oc.disabled = false;
+  }
+}
+function onTaskAccountChange() {
+  document.getElementById('nasBrowser').classList.add('hidden');
+}
+function openTaskModal() {
+  if (!state.accounts.length) {
+    switchTab('accounts');
+    toast('Connect a NAS account first', true);
+    return;
+  }
+  document.getElementById('taskModalTitle').textContent = 'New Sync Task';
+  document.getElementById('editTaskId').value = '';
+  document.getElementById('taskPathsSection').classList.remove('hidden');
+  document.getElementById('taskAccId').disabled = false;
+  populateAccountSelect();
+  document.getElementById('taskName').value = '';
+  document.getElementById('taskMode').value = 'bisynchronous';
+  document.getElementById('taskOpenCloud').checked = true;
+  document.getElementById('taskOpenCloud').disabled = false;
+  document.getElementById('taskNasPath').value = '';
+  document.getElementById('taskPcPath').value = '';
+  document.getElementById('ruleDotfiles').checked = true;
+  document.getElementById('ruleExtEnabled').checked = true;
+  document.getElementById('ruleExts').value = 'lnk,pst,swp';
+  document.getElementById('ruleMinEnabled').checked = false;
+  document.getElementById('ruleMaxEnabled').checked = false;
+  document.getElementById('taskExcludedFolders').value = '';
+  document.getElementById('taskModal').classList.remove('hidden');
+}
+function openEditTaskModal(id) {
+  const t = state.tasks.find(x => x.id === id);
+  if (!t) return;
+  document.getElementById('taskModalTitle').textContent = 'Edit Sync Task';
+  document.getElementById('editTaskId').value = String(id);
+  document.getElementById('taskPathsSection').classList.add('hidden');
+  populateAccountSelect(t.nas_acc_id);
+  document.getElementById('taskAccId').disabled = true;
+  document.getElementById('taskName').value = t.name;
+  document.getElementById('taskMode').value = t.mode;
+  document.getElementById('taskOpenCloud').checked = !!t.open_cloud;
+  onSyncModeChange();
+  const r = t.filter_rule || {};
+  document.getElementById('ruleDotfiles').checked = !!r.ignore_dotfiles;
+  document.getElementById('ruleExtEnabled').checked = !!r.enable_ignore_ext;
+  document.getElementById('ruleExts').value = (r.ignore_extensions || []).join(',');
+  document.getElementById('ruleMinEnabled').checked = !!r.enable_size_lower;
+  document.getElementById('ruleMinSize').value = r.size_lower_bound || 10240;
+  document.getElementById('ruleMaxEnabled').checked = !!r.enable_size_upper;
+  document.getElementById('ruleMaxSize').value = r.size_upper_bound || 10737418240;
+  document.getElementById('taskExcludedFolders').value = (t.excluded_folders || []).join('\n');
+  document.getElementById('taskModal').classList.remove('hidden');
+}
+function closeTaskModal() {
+  document.getElementById('taskModal').classList.add('hidden');
+}
+async function browseNas(path) {
+  const accId = document.getElementById('taskAccId').value;
+  const box = document.getElementById('nasBrowser');
+  box.classList.remove('hidden');
+  box.innerHTML = '<div class="muted" style="padding:6px;">Loading NAS folders...</div>';
+  try {
+    const data = await api(`/api/nas/ls?nas_acc_id=${encodeURIComponent(accId)}&path=${encodeURIComponent(path)}`);
+    const parent = path && path !== '/' ? path.split('/').slice(0,-1).join('/') || '/' : '';
+    let html = parent ? `<div class="browser-item" onclick="browseNas('${esc(parent)}')"><span>.. (Up)</span></div>` : '';
+    const dirs = (data.items || []).filter(i => i.is_dir);
+    html += dirs.map(d => `
+      <div class="browser-item">
+        <span onclick="browseNas('${esc(d.path)}')" style="flex:1;">&#128193; ${esc(d.name)} <span class="muted">${esc(d.path)}</span></span>
+        <button type="button" class="btn" onclick="selectNasPath('${esc(d.path)}')">Select</button>
+      </div>
+    `).join('') || '<div class="muted" style="padding:6px;">Empty directory</div>';
+    box.innerHTML = html;
+  } catch (err) {
+    box.innerHTML = `<div class="muted" style="padding:6px;color:var(--err);">${esc(err.message)}</div>`;
+  }
+}
+function selectNasPath(p) {
+  document.getElementById('taskNasPath').value = p;
+  document.getElementById('nasBrowser').classList.add('hidden');
+}
+async function browseLocal(path) {
+  const box = document.getElementById('localBrowser');
+  box.classList.remove('hidden');
+  try {
+    const data = await api(`/api/local/ls?path=${encodeURIComponent(path)}`);
+    let html = path ? `<div class="browser-item" onclick="browseLocal('')"><span>Roots / Drives</span></div>` : '';
+    html += (data.items || []).map(d => `
+      <div class="browser-item">
+        <span onclick="browseLocal('${esc(d.path)}')" style="flex:1;">&#128193; ${esc(d.name)}</span>
+        <button type="button" class="btn" onclick="selectLocalPath('${esc(d.path)}')">Select</button>
+      </div>
+    `).join('') || '<div class="muted" style="padding:6px;">No subdirectories</div>';
+    box.innerHTML = html;
+  } catch (err) {
+    box.innerHTML = `<div class="muted" style="padding:6px;color:var(--err);">${esc(err.message)}</div>`;
+  }
+}
+function selectLocalPath(p) {
+  document.getElementById('taskPcPath').value = p;
+  document.getElementById('localBrowser').classList.add('hidden');
+}
+async function submitTask(e) {
+  e.preventDefault();
+  const editId = document.getElementById('editTaskId').value;
+  const exts = document.getElementById('ruleExts').value.split(',').map(s => s.trim()).filter(Boolean);
+  const excluded = document.getElementById('taskExcludedFolders').value.split('\n').map(s => s.trim()).filter(Boolean);
+  const rule = {
+    ignore_dotfiles: document.getElementById('ruleDotfiles').checked,
+    enable_ignore_ext: document.getElementById('ruleExtEnabled').checked,
+    ignore_extensions: exts,
+    enable_size_lower: document.getElementById('ruleMinEnabled').checked,
+    size_lower_bound: Number(document.getElementById('ruleMinSize').value || 0),
+    enable_size_upper: document.getElementById('ruleMaxEnabled').checked,
+    size_upper_bound: Number(document.getElementById('ruleMaxSize').value || 0)
+  };
+  try {
+    if (editId) {
+      await api(`/api/tasks/${editId}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: document.getElementById('taskName').value.trim(),
+          mode: document.getElementById('taskMode').value,
+          open_cloud: document.getElementById('taskOpenCloud').checked,
+          filter_rule: rule,
+          excluded_folders: excluded
+        })
+      });
+      toast('Task updated');
+    } else {
+      await api('/api/tasks', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: document.getElementById('taskName').value.trim(),
+          nas_acc_id: Number(document.getElementById('taskAccId').value),
+          mode: document.getElementById('taskMode').value,
+          open_cloud: document.getElementById('taskOpenCloud').checked,
+          nas_path: document.getElementById('taskNasPath').value.trim(),
+          pc_path: document.getElementById('taskPcPath').value.trim(),
+          filter_rule: rule,
+          excluded_folders: excluded
+        })
+      });
+      toast('Task created');
+    }
+    closeTaskModal();
+    await refreshAll();
+  } catch (err) { toast(err.message, true); }
+}
+
+async function loadLogs(page) {
+  state.logPage = page;
+  const kw = document.getElementById('logKeyword').value.trim();
+  const st = document.getElementById('logStatus').value;
+  let url = `/api/logs?page=${page}&page_size=30&keyword=${encodeURIComponent(kw)}`;
+  if (st !== '') url += `&status=${st}`;
+  const resp = await api(url);
+  document.getElementById('logsTotal').textContent = `${resp.total} records`;
+  document.getElementById('logsPageLabel').textContent = `Page ${page}`;
+  document.getElementById('logsBody').innerHTML = (resp.list || []).map(r => `
+    <tr>
+      <td class="muted">${new Date(r.created_at).toLocaleString()}</td>
+      <td>${esc(r.sync_folder)}</td>
+      <td>${esc(ACTION_LABELS[r.action_code] || r.action_code)}</td>
+      <td><code>${esc(r.path)}</code></td>
+      <td>${r.status === 1 ? '<span class="badge ok">OK</span>' : '<span class="badge err">Fail #' + r.failed_code + '</span>'}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="5" class="muted">No logs</td></tr>';
+}
+function debounceLogs() { clearTimeout(state.logTimer); state.logTimer = setTimeout(() => loadLogs(1), 250); }
+function prevLogPage() { if (state.logPage > 1) loadLogs(state.logPage - 1); }
+function nextLogPage() { loadLogs(state.logPage + 1); }
+async function clearLogs() { await api('/api/logs', { method: 'DELETE' }); loadLogs(1); }
+
+async function loadSettings() {
+  const s = await api('/api/settings');
+  document.getElementById('setUploadLimit').value = s.upload_limit_kbps;
+  document.getElementById('setDownloadLimit').value = s.download_limit_kbps;
+  document.getElementById('setLogDays').value = (s.settings && s.settings.log_save_day) || 360;
+  document.getElementById('setLogRows').value = (s.settings && s.settings.log_save_size) || 1000000;
+  document.getElementById('setAutostart').checked = !!s.autostart;
+  document.getElementById('setAutostart').disabled = !!s.isolated;
+  document.getElementById('setUseTls').checked = !s.settings || s.settings.use_tls !== '0';
+  document.getElementById('setInsecureTls').checked = !s.settings || s.settings.danger_accept_invalid_certs !== '0';
+  document.getElementById('isolatedFlag').textContent = s.isolated ? 'Mode: Isolated' : 'Mode: Production';
+  document.getElementById('diagMeta').textContent = `Data Dir: ${s.data_dir} | Pipe: ${s.pipe_name}`;
+  document.getElementById('runtimeLogs').textContent = (s.runtime_logs || []).join('\n') || '(no runtime logs)';
+}
+async function saveSettings() {
+  try {
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({
+        upload_limit_kbps: Number(document.getElementById('setUploadLimit').value),
+        download_limit_kbps: Number(document.getElementById('setDownloadLimit').value),
+        log_save_day: Number(document.getElementById('setLogDays').value),
+        log_save_size: Number(document.getElementById('setLogRows').value),
+        autostart: document.getElementById('setAutostart').checked,
+        use_tls: document.getElementById('setUseTls').checked,
+        danger_accept_invalid_certs: document.getElementById('setInsecureTls').checked
+      })
+    });
+    toast('Settings saved');
+    loadSettings();
+  } catch (err) { toast(err.message, true); }
+}
+
+function connectSSE() {
+  const es = new EventSource('/api/events');
+  es.addEventListener('status', e => updateStatusUI(JSON.parse(e.data)));
+  es.addEventListener('global_status', e => updateStatusUI(JSON.parse(e.data)));
+  es.addEventListener('progress', e => {
+    const d = JSON.parse(e.data);
+    if (state.status) { state.status.extended_logs = d.extended_logs; updateStatusUI(state.status); }
+  });
+  es.addEventListener('task_status', () => refreshAll().catch(() => {}));
+  es.addEventListener('log_added', () => { if (state.currentTab === 'logs') loadLogs(state.logPage).catch(() => {}); });
+}
+
+(function init() {
+  const savedTheme = localStorage.getItem('fnsync_theme');
+  if (savedTheme) document.documentElement.setAttribute('data-theme', savedTheme);
+  api('/api/settings').then(s => {
+    document.getElementById('isolatedFlag').textContent = s.isolated ? 'Mode: Isolated' : 'Mode: Production';
+    if (s.settings && s.settings.theme) document.documentElement.setAttribute('data-theme', s.settings.theme);
+  }).catch(() => {});
+  refreshAll().catch(() => {});
+  connectSSE();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,488 @@
+//! Pure Win32 `Shell_NotifyIconW` system tray icon and hidden message window.
+//!
+//! Runs directly on the main thread using blocking `GetMessageW` (0% idle CPU, zero extra
+//! helper threads, zero WebView2).
+
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::Arc;
+
+use fnsync_core::SyncEngine;
+use fnsync_proto::models::{SyncTotalStatus, TaskStatus};
+use tokio::sync::Notify;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
+    GWLP_USERDATA, HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
+    WM_CREATE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
+};
+
+use crate::web::{open_url_in_browser, status_label};
+
+const TRAY_ICON_ID: u32 = 1;
+const WM_APP_TRAY: u32 = WM_APP + 1;
+const WM_APP_UPDATE_STATUS: u32 = WM_APP + 2;
+const WM_APP_EXIT: u32 = WM_APP + 3;
+
+const IDM_STATUS_HEADER: usize = 1000;
+const IDM_OPEN_DASHBOARD: usize = 1001;
+const IDM_TOGGLE_PAUSE: usize = 1002;
+const IDM_EXIT: usize = 1003;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum TrayBadge {
+    Ok = 0,
+    Syncing = 1,
+    Paused = 2,
+    Error = 3,
+}
+
+impl TrayBadge {
+    fn from_total_status(s: SyncTotalStatus) -> Self {
+        match s {
+            SyncTotalStatus::Syncing | SyncTotalStatus::Connecting => Self::Syncing,
+            SyncTotalStatus::Paused => Self::Paused,
+            SyncTotalStatus::AccountError
+            | SyncTotalStatus::SyncFailed
+            | SyncTotalStatus::StatusError
+            | SyncTotalStatus::PermissionError => Self::Error,
+            SyncTotalStatus::NoTask | SyncTotalStatus::Completed => Self::Ok,
+        }
+    }
+
+    fn bgra(self) -> [u8; 4] {
+        // BGRA little-endian bytes
+        match self {
+            Self::Ok => [0x5e, 0xc5, 0x22, 0xff],      // #22c55e green
+            Self::Syncing => [0xf6, 0x82, 0x3b, 0xff], // #3b82f6 blue
+            Self::Paused => [0x0b, 0x9e, 0xf5, 0xff],  // #f59e0b amber
+            Self::Error => [0x44, 0x44, 0xef, 0xff],   // #ef4444 red
+        }
+    }
+}
+
+struct TrayContext {
+    engine: Arc<SyncEngine>,
+    runtime: tokio::runtime::Handle,
+    dashboard_url: String,
+    shutdown_notify: Arc<Notify>,
+    current_status: AtomicU8,
+    paused_all: AtomicBool,
+    taskbar_created_msg: u32,
+    icons: [HICON; 4],
+}
+
+impl TrayContext {
+    fn sync_status(&self) -> SyncTotalStatus {
+        let raw = self.current_status.load(Ordering::Acquire) as i32;
+        SyncTotalStatus::try_from(raw).unwrap_or(SyncTotalStatus::NoTask)
+    }
+
+    fn current_icon(&self) -> HICON {
+        let badge = TrayBadge::from_total_status(self.sync_status()) as usize;
+        self.icons[badge]
+    }
+
+    fn tooltip_text(&self) -> String {
+        format!("FnSync ARM64 — {}", status_label(self.sync_status()))
+    }
+
+    fn refresh_snapshot(&self) {
+        let (total, paused) = self.runtime.block_on(async {
+            let summary = self.engine.get_global_status().await;
+            let total = SyncTotalStatus::from_global_status(&summary);
+            let paused = summary.task_count > 0 && summary.paused_count == summary.task_count;
+            (total, paused)
+        });
+        self.current_status.store(total as i32 as u8, Ordering::Release);
+        self.paused_all.store(paused, Ordering::Release);
+    }
+
+    fn toggle_pause_all(&self) {
+        let should_resume = self.paused_all.load(Ordering::Acquire);
+        let engine = Arc::clone(&self.engine);
+        self.runtime.spawn(async move {
+            if let Ok(tasks) = engine.store().get_all_tasks() {
+                for task in tasks {
+                    if should_resume && task.status == TaskStatus::Paused.as_i32() {
+                        let _ = engine.resume_task(task.id).await;
+                    } else if !should_resume && task.status != TaskStatus::Paused.as_i32() {
+                        let _ = engine.pause_task(task.id).await;
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl Drop for TrayContext {
+    fn drop(&mut self) {
+        for icon in self.icons {
+            if !icon.is_invalid() {
+                unsafe {
+                    let _ = DestroyIcon(icon);
+                }
+            }
+        }
+    }
+}
+
+/// Runs the Win32 tray message loop on the calling thread until Exit or `shutdown_notify`.
+pub fn run_tray_loop(
+    engine: Arc<SyncEngine>,
+    runtime: tokio::runtime::Handle,
+    dashboard_url: String,
+    shutdown_notify: Arc<Notify>,
+) -> Result<(), String> {
+    let icons = [
+        create_badge_icon(TrayBadge::Ok)?,
+        create_badge_icon(TrayBadge::Syncing)?,
+        create_badge_icon(TrayBadge::Paused)?,
+        create_badge_icon(TrayBadge::Error)?,
+    ];
+
+    let taskbar_created_msg = unsafe {
+        RegisterWindowMessageW(PCWSTR(to_wide_null("TaskbarCreated").as_ptr()))
+    };
+
+    let ctx = Box::new(TrayContext {
+        engine: Arc::clone(&engine),
+        runtime: runtime.clone(),
+        dashboard_url,
+        shutdown_notify: Arc::clone(&shutdown_notify),
+        current_status: AtomicU8::new(SyncTotalStatus::NoTask as u8),
+        paused_all: AtomicBool::new(false),
+        taskbar_created_msg,
+        icons,
+    });
+    ctx.refresh_snapshot();
+
+    let hinstance = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+    let class_name = to_wide_null("FnSyncArm64TrayWindow");
+
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(tray_wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    let atom = unsafe { RegisterClassExW(&wc) };
+    if atom == 0 {
+        return Err("RegisterClassExW failed".to_string());
+    }
+
+    let ctx_ptr = Box::into_raw(ctx);
+    let title_w = to_wide_null("FnSync ARM64");
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinstance,
+            Some(ctx_ptr.cast()),
+        )
+    }
+    .map_err(|e| {
+        unsafe { drop(Box::from_raw(ctx_ptr)) };
+        format!("CreateWindowExW failed: {e}")
+    })?;
+
+    let hwnd_raw = Arc::new(AtomicIsize::new(hwnd.0 as isize));
+    let bridge_shutdown = Arc::clone(&shutdown_notify);
+    let bridge_hwnd = Arc::clone(&hwnd_raw);
+    let mut rx = engine.subscribe_events();
+    let updater_task = runtime.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = bridge_shutdown.notified() => {
+                    let raw = bridge_hwnd.load(Ordering::Acquire);
+                    if raw != 0 {
+                        let h = HWND(raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(h, WM_APP_EXIT, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    break;
+                }
+                ev = rx.recv() => {
+                    match ev {
+                        Ok(fnsync_core::EngineEvent::GlobalStatusUpdated { .. })
+                        | Ok(fnsync_core::EngineEvent::TaskStatusChanged { .. })
+                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let raw = bridge_hwnd.load(Ordering::Acquire);
+                            if raw != 0 {
+                                let h = HWND(raw as *mut core::ffi::c_void);
+                                unsafe {
+                                    let _ = PostMessageW(h, WM_APP_UPDATE_STATUS, WPARAM(0), LPARAM(0));
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    hwnd_raw.store(0, Ordering::Release);
+    updater_task.abort();
+    shutdown_notify.notify_waiters();
+
+    unsafe {
+        drop(Box::from_raw(ctx_ptr));
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        if let Some(ctx) = get_ctx(hwnd) {
+            let _ = shell_notify_add_or_modify(hwnd, NIM_ADD, ctx.current_icon(), &ctx.tooltip_text());
+        }
+        return LRESULT(0);
+    }
+
+    let Some(ctx) = get_ctx(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+
+    if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
+        let _ = shell_notify_add_or_modify(hwnd, NIM_ADD, ctx.current_icon(), &ctx.tooltip_text());
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_APP_UPDATE_STATUS => {
+            ctx.refresh_snapshot();
+            let _ = shell_notify_add_or_modify(
+                hwnd,
+                NIM_MODIFY,
+                ctx.current_icon(),
+                &ctx.tooltip_text(),
+            );
+            LRESULT(0)
+        }
+        WM_APP_EXIT => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            match ev {
+                WM_LBUTTONDBLCLK => {
+                    if let Err(e) = open_url_in_browser(&ctx.dashboard_url) {
+                        tracing::warn!("failed to open dashboard: {e}");
+                    }
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    show_tray_context_menu(hwnd, ctx);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd = wparam.0 & 0xFFFF;
+            match cmd {
+                IDM_OPEN_DASHBOARD => {
+                    if let Err(e) = open_url_in_browser(&ctx.dashboard_url) {
+                        tracing::warn!("failed to open dashboard: {e}");
+                    }
+                }
+                IDM_TOGGLE_PAUSE => {
+                    ctx.toggle_pause_all();
+                }
+                IDM_EXIT => {
+                    ctx.shutdown_notify.notify_waiters();
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = shell_notify_delete(hwnd);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn get_ctx<'a>(hwnd: HWND) -> Option<&'a TrayContext> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayContext;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(&*ptr)
+    }
+}
+
+unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let status_text = to_wide_null(&ctx.tooltip_text());
+    let open_text = to_wide_null("Open Web Dashboard");
+    let toggle_text = to_wide_null(if ctx.paused_all.load(Ordering::Acquire) {
+        "Resume All"
+    } else {
+        "Pause All"
+    });
+    let exit_text = to_wide_null("Exit");
+
+    let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS_HEADER, PCWSTR(status_text.as_ptr()));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_DASHBOARD, PCWSTR(open_text.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, IDM_TOGGLE_PAUSE, PCWSTR(toggle_text.as_ptr()));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, PCWSTR(exit_text.as_ptr()));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    );
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(menu);
+}
+
+fn shell_notify_add_or_modify(
+    hwnd: HWND,
+    action: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE,
+    icon: HICON,
+    tip: &str,
+) -> bool {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let wide_tip: Vec<u16> = tip.encode_utf16().collect();
+    let copy_len = wide_tip.len().min(nid.szTip.len().saturating_sub(1));
+    nid.szTip[..copy_len].copy_from_slice(&wide_tip[..copy_len]);
+    nid.szTip[copy_len] = 0;
+
+    unsafe { Shell_NotifyIconW(action, &nid) }.as_bool()
+}
+
+fn shell_notify_delete(hwnd: HWND) -> bool {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) }.as_bool()
+}
+
+fn create_badge_icon(badge: TrayBadge) -> Result<HICON, String> {
+    const W: usize = 16;
+    const H: usize = 16;
+    let color = badge.bgra();
+    let mut pixels = vec![0u8; W * H * 4];
+
+    for y in 0..H {
+        for x in 0..W {
+            let dx = x as f32 - 7.5;
+            let dy = y as f32 - 7.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = (y * W + x) * 4;
+            if dist <= 6.5 {
+                // Crisp outer ring + bright core
+                if dist >= 5.2 {
+                    pixels[idx..idx + 4].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+                } else {
+                    pixels[idx..idx + 4].copy_from_slice(&color);
+                }
+            }
+        }
+    }
+
+    let color_bmp: HBITMAP = unsafe {
+        CreateBitmap(
+            W as i32,
+            H as i32,
+            1,
+            32,
+            Some(pixels.as_ptr().cast()),
+        )
+    };
+    if color_bmp.is_invalid() {
+        return Err("CreateBitmap(color) failed".to_string());
+    }
+
+    let mask_bmp: HBITMAP = unsafe { CreateBitmap(W as i32, H as i32, 1, 1, None) };
+    if mask_bmp.is_invalid() {
+        unsafe {
+            let _ = DeleteObject(color_bmp);
+        }
+        return Err("CreateBitmap(mask) failed".to_string());
+    }
+
+    let ii = ICONINFO {
+        fIcon: BOOL(1),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bmp,
+        hbmColor: color_bmp,
+    };
+    let icon = unsafe { CreateIconIndirect(&ii) };
+    unsafe {
+        let _ = DeleteObject(color_bmp);
+        let _ = DeleteObject(mask_bmp);
+    }
+    icon.map_err(|e| format!("CreateIconIndirect failed: {e}"))
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}

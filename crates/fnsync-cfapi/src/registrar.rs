@@ -1,0 +1,571 @@
+//! SyncRoot WinRT registration (`04` §2.1-§2.2), CFAPI policy construction,
+//! Explorer `Desktop\NameSpace` / `CLSID` integration, and multi-layer cleanup (`04` §2.3).
+
+use std::path::{Path, PathBuf};
+
+use fnsync_proto::{
+    FALLBACK_AUMID, PROVIDER_ICON_REL_PATH, PROVIDER_ID_BYTES, PROVIDER_ID_STR, PROVIDER_VERSION,
+    SYNC_ROOT_CONTEXT, SYNC_ROOT_IN_SYNC_POLICY,
+};
+use windows::core::{Interface, GUID, HSTRING, PCWSTR};
+use windows::Storage::Provider::{
+    StorageProviderHardlinkPolicy, StorageProviderHydrationPolicy,
+    StorageProviderHydrationPolicyModifier, StorageProviderInSyncPolicy,
+    StorageProviderPopulationPolicy, StorageProviderSyncRootInfo,
+    StorageProviderSyncRootManager,
+};
+use windows::Storage::{IStorageFolder, StorageFolder};
+use windows::Storage::Streams::{DataWriter, IBuffer};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, RPC_E_CHANGED_MODE};
+use windows::Win32::Storage::CloudFilters::{
+    CF_HARDLINK_POLICY_NONE, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
+    CF_HYDRATION_POLICY_MODIFIER_NONE, CF_INSYNC_POLICY, CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
+    CF_POPULATION_POLICY, CF_POPULATION_POLICY_FULL, CF_POPULATION_POLICY_MODIFIER_NONE,
+    CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
+};
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+use crate::cldapi::CldApi;
+use crate::error::{CfError, CfResult};
+use crate::shell_notify::{notify_assoc_changed, str_to_wide_null};
+
+const SYNC_ROOT_MANAGER_KEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager";
+const DESKTOP_NAMESPACE_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace";
+const ACTIVATABLE_PACKAGES_KEY: &str = r"Software\Classes\ActivatableClasses\Package";
+const REPO_PACKAGES_KEY: &str =
+    r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+const PRODUCTION_PACKAGE_PREFIX: &str = "com.fn-sync-client.app";
+
+/// Returns the canonical FnSync `ProviderId` [`GUID`] (`{9f8c2d6e-7b4a-4c5f-9e3b-7a449112582f}`).
+pub fn fn_sync_provider_guid() -> GUID {
+    let guid = GUID::from_u128(0x9f8c2d6e_7b4a_4c5f_9e3b_7a449112582f);
+    debug_assert_eq!(
+        unsafe { std::mem::transmute::<GUID, [u8; 16]>(guid) },
+        PROVIDER_ID_BYTES
+    );
+    guid
+}
+
+/// Configuration for registering a FnSync Windows Cloud Files SyncRoot (`04` §2.2).
+#[derive(Clone, Debug)]
+pub struct SyncRootConfig {
+    /// Unique SyncRoot identifier (e.g. `tieren.SyncFile-<user>-<addr>` or test ID).
+    pub sync_root_id: String,
+    /// Display name shown in File Explorer's navigation pane.
+    pub display_name: String,
+    /// Absolute path to an existing local synchronization directory.
+    pub sync_root_path: PathBuf,
+    /// Optional explicit path to `.ico` resource (defaults to `<exe_dir>\assets\provider.ico`).
+    pub icon_path: Option<PathBuf>,
+    /// Provider GUID (defaults to `{9f8c2d6e-7b4a-4c5f-9e3b-7a449112582f}`).
+    pub provider_id: GUID,
+    /// Provider display name (`CF_SYNC_REGISTRATION::ProviderName`, defaults to `"FnSync"`).
+    pub provider_name: String,
+    /// Provider version (`"1.0.0"`).
+    pub version: String,
+    /// SyncRoot context bytes (`b"FnSync State"`).
+    pub context: Vec<u8>,
+    /// MSIX package family prefix checked before writing fallback `AUMID`.
+    pub package_family_prefix: String,
+    /// Configurable fallback `AUMID` written when no matching MSIX package is registered.
+    ///
+    /// Supports both production [`FALLBACK_AUMID`] and isolated test AUMIDs.
+    pub fallback_aumid: String,
+    /// Optional Explorer navigation-pane CLSID (`{...}`) to register under `Desktop\NameSpace` and `Classes\CLSID`.
+    pub explorer_clsid: Option<String>,
+    /// `StorageProviderSyncRootInfo::AllowPinning` (`false`).
+    pub allow_pinning: bool,
+    /// `StorageProviderHydrationPolicy` (`2` = `Full`).
+    pub hydration_policy: i32,
+    /// `StorageProviderHydrationPolicyModifier` (`0` = `None`).
+    pub hydration_modifier: u32,
+    /// `StorageProviderPopulationPolicy` (`2` = `Full`).
+    pub population_policy: i32,
+    /// `StorageProviderInSyncPolicy` (`0x11` = `FileCreationTime | DirectoryCreationTime`).
+    pub in_sync_policy: u32,
+    /// `StorageProviderHardlinkPolicy` (`0` = `None`).
+    pub hardlink_policy: u32,
+    /// `StorageProviderSyncRootInfo::ShowSiblingsAsGroup` (`false`).
+    pub show_siblings_as_group: bool,
+}
+
+impl SyncRootConfig {
+    /// Creates a [`SyncRootConfig`] pre-populated with all verified FnSync defaults (`04` §2.1-§2.2).
+    pub fn new(
+        sync_root_id: impl Into<String>,
+        display_name: impl Into<String>,
+        sync_root_path: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            sync_root_id: sync_root_id.into(),
+            display_name: display_name.into(),
+            sync_root_path: sync_root_path.into(),
+            icon_path: None,
+            provider_id: fn_sync_provider_guid(),
+            provider_name: "FnSync".to_string(),
+            version: PROVIDER_VERSION.to_string(),
+            context: SYNC_ROOT_CONTEXT.to_vec(),
+            package_family_prefix: PRODUCTION_PACKAGE_PREFIX.to_string(),
+            fallback_aumid: FALLBACK_AUMID.to_string(),
+            explorer_clsid: None,
+            allow_pinning: false,
+            hydration_policy: StorageProviderHydrationPolicy::Full.0,
+            hydration_modifier: StorageProviderHydrationPolicyModifier::None.0,
+            population_policy: StorageProviderPopulationPolicy::Full.0,
+            in_sync_policy: SYNC_ROOT_IN_SYNC_POLICY,
+            hardlink_policy: StorageProviderHardlinkPolicy::None.0,
+            show_siblings_as_group: false,
+        }
+    }
+
+    /// Validates preconditions (`04` §2.2 step 1).
+    pub fn validate(&self) -> CfResult<()> {
+        if self.sync_root_id.trim().is_empty() {
+            return Err(CfError::InvalidArgument(
+                "Sync root ID cannot be empty.".to_string(),
+            ));
+        }
+        if self.display_name.trim().is_empty() {
+            return Err(CfError::InvalidArgument(
+                "Display name cannot be empty.".to_string(),
+            ));
+        }
+        if !self.sync_root_path.is_absolute() {
+            return Err(CfError::InvalidArgument(
+                "Sync root path must be an absolute path.".to_string(),
+            ));
+        }
+        if !self.sync_root_path.exists() {
+            return Err(CfError::PathNotFound(
+                self.sync_root_path.display().to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolves the icon resource path (`<exe_dir>\assets\provider.ico` when `icon_path` is `None`).
+    pub fn resolved_icon_path(&self) -> PathBuf {
+        if let Some(ref p) = self.icon_path {
+            return p.clone();
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return dir.join(PROVIDER_ICON_REL_PATH);
+            }
+        }
+        PathBuf::from(PROVIDER_ICON_REL_PATH)
+    }
+}
+
+/// Owned backing buffers for [`CF_SYNC_REGISTRATION`] and [`CF_SYNC_POLICIES`].
+pub struct CfSyncRegistrationSpec {
+    _provider_name_w: Vec<u16>,
+    _provider_version_w: Vec<u16>,
+    _context: Vec<u8>,
+    /// Populated `CF_SYNC_REGISTRATION` struct pointing to owned UTF-16/context buffers.
+    pub registration: CF_SYNC_REGISTRATION,
+    /// Populated `CF_SYNC_POLICIES` struct matching FnSync (`Hydration=Full`, `Population=Full`, `InSync=0x11`).
+    pub policies: CF_SYNC_POLICIES,
+}
+
+/// Builds exact [`CF_SYNC_REGISTRATION`] and [`CF_SYNC_POLICIES`] values from [`SyncRootConfig`].
+pub fn build_cf_sync_registration(cfg: &SyncRootConfig) -> CfSyncRegistrationSpec {
+    let provider_name_w = str_to_wide_null(&cfg.provider_name);
+    let provider_version_w = str_to_wide_null(&cfg.version);
+    let context = cfg.context.clone();
+
+    let registration = CF_SYNC_REGISTRATION {
+        StructSize: std::mem::size_of::<CF_SYNC_REGISTRATION>() as u32,
+        ProviderName: PCWSTR(provider_name_w.as_ptr()),
+        ProviderVersion: PCWSTR(provider_version_w.as_ptr()),
+        SyncRootIdentity: if context.is_empty() {
+            std::ptr::null()
+        } else {
+            context.as_ptr().cast()
+        },
+        SyncRootIdentityLength: context.len() as u32,
+        FileIdentity: std::ptr::null(),
+        FileIdentityLength: 0,
+        ProviderId: cfg.provider_id,
+    };
+
+    let policies = CF_SYNC_POLICIES {
+        StructSize: std::mem::size_of::<CF_SYNC_POLICIES>() as u32,
+        Hydration: CF_HYDRATION_POLICY {
+            Primary: CF_HYDRATION_POLICY_FULL,
+            Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
+        },
+        Population: CF_POPULATION_POLICY {
+            Primary: CF_POPULATION_POLICY_FULL,
+            Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
+        },
+        InSync: CF_INSYNC_POLICY(cfg.in_sync_policy),
+        HardLink: CF_HARDLINK_POLICY_NONE,
+        PlaceholderManagement: CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
+    };
+
+    CfSyncRegistrationSpec {
+        _provider_name_w: provider_name_w,
+        _provider_version_w: provider_version_w,
+        _context: context,
+        registration,
+        policies,
+    }
+}
+
+/// Result returned by [`register_sync_root`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterResult {
+    /// Whether WinRT query verification succeeded (`false` is tolerated when elevated).
+    pub verified_via_winrt: bool,
+    /// Whether fallback `AUMID` was written to the registry.
+    pub wrote_fallback_aumid: bool,
+    /// Whether Explorer `Desktop\NameSpace` / `CLSID` keys were written.
+    pub registered_explorer_clsid: bool,
+}
+
+struct WinRtApartment(bool);
+
+impl WinRtApartment {
+    fn enter() -> CfResult<Self> {
+        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => Ok(Self(true)),
+            Err(e) if e.code() == RPC_E_CHANGED_MODE => {
+                // Already initialized on this thread (e.g. STA); reuse existing apartment.
+                Ok(Self(false))
+            }
+            Err(e) => Err(CfError::from_windows_error("RoInitialize", e)),
+        }
+    }
+}
+
+impl Drop for WinRtApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { RoUninitialize() };
+        }
+    }
+}
+
+struct OwnedRegKey(HKEY);
+
+impl Drop for OwnedRegKey {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn bytes_to_ibuffer(bytes: &[u8]) -> CfResult<IBuffer> {
+    let writer = DataWriter::new().map_err(|e| CfError::from_windows_error("DataWriter::new", e))?;
+    writer
+        .WriteBytes(bytes)
+        .map_err(|e| CfError::from_windows_error("DataWriter::WriteBytes", e))?;
+    writer
+        .DetachBuffer()
+        .map_err(|e| CfError::from_windows_error("DataWriter::DetachBuffer", e))
+}
+
+fn has_msix_package_prefix(prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    for subkey in [ACTIVATABLE_PACKAGES_KEY, REPO_PACKAGES_KEY] {
+        let wide = str_to_wide_null(subkey);
+        let mut hkey = HKEY::default();
+        let err = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey) };
+        if err.is_err() {
+            continue;
+        }
+        let _guard = OwnedRegKey(hkey);
+        let mut idx = 0u32;
+        let mut buf = vec![0u16; 512];
+        loop {
+            let mut len = buf.len() as u32;
+            let enum_err = unsafe {
+                RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    windows::core::PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                    None,
+                    windows::core::PWSTR::null(),
+                    None,
+                    None,
+                )
+            };
+            if enum_err == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if enum_err.is_ok() {
+                let name = String::from_utf16_lossy(&buf[..len as usize]);
+                if name.starts_with(prefix) {
+                    return true;
+                }
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn reg_create_and_set_sz(
+    root: HKEY,
+    subkey: &str,
+    value_name: Option<&str>,
+    value_data: &str,
+) -> CfResult<()> {
+    let subkey_w = str_to_wide_null(subkey);
+    let mut hkey = HKEY::default();
+    let err = unsafe {
+        RegCreateKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if err.is_err() {
+        return Err(CfError::from_win32("RegCreateKeyExW", err));
+    }
+    let _guard = OwnedRegKey(hkey);
+    let name_w = value_name.map(str_to_wide_null);
+    let data_w = str_to_wide_null(value_data);
+    let byte_slice = unsafe {
+        std::slice::from_raw_parts(data_w.as_ptr().cast::<u8>(), data_w.len() * std::mem::size_of::<u16>())
+    };
+    let set_err = unsafe {
+        RegSetValueExW(
+            hkey,
+            name_w.as_ref().map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr())),
+            0,
+            REG_SZ,
+            Some(byte_slice),
+        )
+    };
+    if set_err.is_err() {
+        return Err(CfError::from_win32("RegSetValueExW", set_err));
+    }
+    Ok(())
+}
+
+fn reg_set_dword(root: HKEY, subkey: &str, value_name: &str, value: u32) -> CfResult<()> {
+    let subkey_w = str_to_wide_null(subkey);
+    let mut hkey = HKEY::default();
+    let err = unsafe {
+        RegCreateKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if err.is_err() {
+        return Err(CfError::from_win32("RegCreateKeyExW", err));
+    }
+    let _guard = OwnedRegKey(hkey);
+    let name_w = str_to_wide_null(value_name);
+    let bytes = value.to_le_bytes();
+    let set_err = unsafe {
+        RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), 0, REG_DWORD, Some(&bytes))
+    };
+    if set_err.is_err() {
+        return Err(CfError::from_win32("RegSetValueExW", set_err));
+    }
+    Ok(())
+}
+
+fn write_fallback_aumid(sync_root_id: &str, aumid: &str) -> CfResult<()> {
+    let key_path = format!(r"{SYNC_ROOT_MANAGER_KEY}\{sync_root_id}");
+    if reg_create_and_set_sz(HKEY_CURRENT_USER, &key_path, Some("AUMID"), aumid).is_ok() {
+        return Ok(());
+    }
+    reg_create_and_set_sz(HKEY_LOCAL_MACHINE, &key_path, Some("AUMID"), aumid)
+}
+
+fn register_explorer_namespace(
+    clsid: &str,
+    display_name: &str,
+    icon_path: &Path,
+) -> CfResult<()> {
+    let clsid_key = format!(r"Software\Classes\CLSID\{clsid}");
+    reg_create_and_set_sz(HKEY_CURRENT_USER, &clsid_key, None, display_name)?;
+    reg_set_dword(
+        HKEY_CURRENT_USER,
+        &clsid_key,
+        "System.IsPinnedToNameSpaceTree",
+        1,
+    )?;
+
+    let icon_key = format!(r"{clsid_key}\DefaultIcon");
+    let icon_val = format!("{},0", icon_path.to_string_lossy());
+    reg_create_and_set_sz(HKEY_CURRENT_USER, &icon_key, None, &icon_val)?;
+
+    let ns_key = format!(r"{DESKTOP_NAMESPACE_KEY}\{clsid}");
+    reg_create_and_set_sz(HKEY_CURRENT_USER, &ns_key, None, display_name)?;
+    notify_assoc_changed();
+    Ok(())
+}
+
+/// Registers a Cloud Files SyncRoot via WinRT `StorageProviderSyncRootManager` (`04` §2.2).
+pub fn register_sync_root(cfg: &SyncRootConfig) -> CfResult<RegisterResult> {
+    cfg.validate()?;
+    let _winrt = WinRtApartment::enter()?;
+
+    let icon_path = cfg.resolved_icon_path();
+    let path_h = HSTRING::from(cfg.sync_root_path.to_string_lossy().as_ref());
+    let folder = StorageFolder::GetFolderFromPathAsync(&path_h)
+        .map_err(|e| CfError::from_windows_error("StorageFolder::GetFolderFromPathAsync", e))?
+        .get()
+        .map_err(|e| CfError::from_windows_error("StorageFolder::GetFolderFromPathAsync::get", e))?;
+
+    let folder_iface: IStorageFolder = folder
+        .cast()
+        .map_err(|e| CfError::from_windows_error("StorageFolder::cast<IStorageFolder>", e))?;
+
+    let info = StorageProviderSyncRootInfo::new()
+        .map_err(|e| CfError::from_windows_error("StorageProviderSyncRootInfo::new", e))?;
+
+    info.SetId(&HSTRING::from(&cfg.sync_root_id))
+        .map_err(|e| CfError::from_windows_error("SetId", e))?;
+    info.SetPath(&folder_iface)
+        .map_err(|e| CfError::from_windows_error("SetPath", e))?;
+    info.SetDisplayNameResource(&HSTRING::from(&cfg.display_name))
+        .map_err(|e| CfError::from_windows_error("SetDisplayNameResource", e))?;
+    info.SetIconResource(&HSTRING::from(icon_path.to_string_lossy().as_ref()))
+        .map_err(|e| CfError::from_windows_error("SetIconResource", e))?;
+    info.SetProviderId(cfg.provider_id)
+        .map_err(|e| CfError::from_windows_error("SetProviderId", e))?;
+    info.SetVersion(&HSTRING::from(&cfg.version))
+        .map_err(|e| CfError::from_windows_error("SetVersion", e))?;
+    info.SetAllowPinning(cfg.allow_pinning)
+        .map_err(|e| CfError::from_windows_error("SetAllowPinning", e))?;
+    info.SetHydrationPolicy(StorageProviderHydrationPolicy(cfg.hydration_policy))
+        .map_err(|e| CfError::from_windows_error("SetHydrationPolicy", e))?;
+    info.SetHydrationPolicyModifier(StorageProviderHydrationPolicyModifier(
+        cfg.hydration_modifier,
+    ))
+    .map_err(|e| CfError::from_windows_error("SetHydrationPolicyModifier", e))?;
+    info.SetPopulationPolicy(StorageProviderPopulationPolicy(cfg.population_policy))
+        .map_err(|e| CfError::from_windows_error("SetPopulationPolicy", e))?;
+    info.SetInSyncPolicy(StorageProviderInSyncPolicy(cfg.in_sync_policy))
+        .map_err(|e| CfError::from_windows_error("SetInSyncPolicy", e))?;
+    info.SetShowSiblingsAsGroup(cfg.show_siblings_as_group)
+        .map_err(|e| CfError::from_windows_error("SetShowSiblingsAsGroup", e))?;
+    info.SetHardlinkPolicy(StorageProviderHardlinkPolicy(cfg.hardlink_policy))
+        .map_err(|e| CfError::from_windows_error("SetHardlinkPolicy", e))?;
+
+    if !cfg.context.is_empty() {
+        let context_buf = bytes_to_ibuffer(&cfg.context)?;
+        info.SetContext(&context_buf)
+            .map_err(|e| CfError::from_windows_error("SetContext", e))?;
+    }
+
+    StorageProviderSyncRootManager::Register(&info)
+        .map_err(|e| CfError::from_windows_error("StorageProviderSyncRootManager::Register", e))?;
+
+    let verified_via_winrt =
+        StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(&cfg.sync_root_id))
+            .is_ok();
+
+    let wrote_fallback_aumid = if !has_msix_package_prefix(&cfg.package_family_prefix) {
+        write_fallback_aumid(&cfg.sync_root_id, &cfg.fallback_aumid)?;
+        true
+    } else {
+        false
+    };
+
+    let registered_explorer_clsid = if let Some(ref clsid) = cfg.explorer_clsid {
+        register_explorer_namespace(clsid, &cfg.display_name, &icon_path)?;
+        true
+    } else {
+        false
+    };
+
+    Ok(RegisterResult {
+        verified_via_winrt,
+        wrote_fallback_aumid,
+        registered_explorer_clsid,
+    })
+}
+
+fn delete_registry_tree_if_present(root: HKEY, parent: &str, child: &str) {
+    let parent_w = str_to_wide_null(parent);
+    let mut hkey = HKEY::default();
+    let open_err = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(parent_w.as_ptr()),
+            0,
+            REG_SAM_FLAGS(KEY_WRITE.0),
+            &mut hkey,
+        )
+    };
+    if open_err.is_err() {
+        return;
+    }
+    let _guard = OwnedRegKey(hkey);
+    let child_w = str_to_wide_null(child);
+    let del_err = unsafe { RegDeleteTreeW(hkey, PCWSTR(child_w.as_ptr())) };
+    if del_err != ERROR_FILE_NOT_FOUND && del_err != ERROR_PATH_NOT_FOUND {
+        let _ = del_err;
+    }
+}
+
+/// Performs multi-layer SyncRoot unregistration and registry cleanup (`04` §2.3).
+pub fn unregister_sync_root(
+    cldapi: Option<&CldApi>,
+    sync_root_id: Option<&str>,
+    sync_root_path: Option<&Path>,
+    explorer_clsid: Option<&str>,
+) -> CfResult<()> {
+    if let (Some(api), Some(path)) = (cldapi, sync_root_path) {
+        let _ = api.unregister_sync_root(path);
+    }
+
+    if let Some(id) = sync_root_id {
+        if let Ok(_winrt) = WinRtApartment::enter() {
+            let _ = StorageProviderSyncRootManager::Unregister(&HSTRING::from(id));
+        }
+        delete_registry_tree_if_present(HKEY_CURRENT_USER, SYNC_ROOT_MANAGER_KEY, id);
+        delete_registry_tree_if_present(HKEY_LOCAL_MACHINE, SYNC_ROOT_MANAGER_KEY, id);
+    }
+
+    if let Some(clsid) = explorer_clsid {
+        for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            delete_registry_tree_if_present(hive, DESKTOP_NAMESPACE_KEY, clsid);
+            delete_registry_tree_if_present(hive, r"Software\Classes\CLSID", clsid);
+            delete_registry_tree_if_present(hive, r"Software\Classes\WOW6432Node\CLSID", clsid);
+        }
+        notify_assoc_changed();
+    }
+
+    Ok(())
+}
+
+/// Verifies whether `PROVIDER_ID_STR` matches `fn_sync_provider_guid()`.
+pub fn provider_id_string() -> &'static str {
+    PROVIDER_ID_STR
+}

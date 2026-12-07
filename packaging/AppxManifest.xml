@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:desktop3="http://schemas.microsoft.com/appx/manifest/desktop/windows10/3"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:cloudfiles2="http://schemas.microsoft.com/appx/manifest/cloudfiles/windows10/2"
+  IgnorableNamespaces="uap uap10 rescap desktop desktop3 desktop4 desktop6 cloudfiles2">
+
+  <!-- Isolated test identity by default to avoid colliding with production com.fn-sync-client.app -->
+  <Identity
+    Name="com.fn-sync-test.re"
+    Publisher="CN=FnSyncTestCert"
+    Version="0.1.0.0"
+    ProcessorArchitecture="arm64" />
+
+  <Properties>
+    <DisplayName>飞牛同步 (ARM64 Test)</DisplayName>
+    <PublisherDisplayName>FnSync ARM64 Test</PublisherDisplayName>
+    <Logo>Assets\icon.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19000.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="zh-CN" />
+  </Resources>
+
+  <Applications>
+    <Application
+      Id="TrimSyncTest"
+      Executable="fnsync-app.exe"
+      uap10:TrustLevel="mediumIL"
+      uap10:RuntimeBehavior="win32App">
+
+      <uap:VisualElements
+        DisplayName="飞牛同步 (ARM64 Test)"
+        Description="飞牛同步 ARM64 隔离测试云文件外壳扩展"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        AppListEntry="none">
+      </uap:VisualElements>
+
+      <Extensions>
+        <desktop3:Extension Category="windows.cloudFiles">
+          <desktop3:CloudFiles>
+            <desktop3:CustomStateHandler Clsid="aaaaaaaa-0000-0000-0000-000000000003" />
+            <desktop3:ThumbnailProviderHandler Clsid="aaaaaaaa-0000-0000-0000-000000000003" />
+            <desktop3:ExtendedPropertyHandler Clsid="aaaaaaaa-0000-0000-0000-000000000003" />
+            <desktop3:BannersHandler Clsid="aaaaaaaa-0000-0000-0000-000000000003" />
+            <desktop3:CloudFilesContextMenus>
+              <desktop3:Verb Id="TrimSyncTestMenu" Clsid="aaaaaaaa-0000-0000-0000-000000000002" />
+            </desktop3:CloudFilesContextMenus>
+          </desktop3:CloudFiles>
+        </desktop3:Extension>
+
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer
+              AppId="aaaaaaaa-0000-0000-0000-000000000001"
+              DisplayName="飞牛同步 ARM64 Test Shell Extension">
+              <com:Class
+                Id="aaaaaaaa-0000-0000-0000-000000000002"
+                Path="trim_ext.dll"
+                ThreadingModel="STA" />
+              <com:Class
+                Id="aaaaaaaa-0000-0000-0000-000000000003"
+                Path="trim_ext.dll"
+                ThreadingModel="STA" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="unvirtualizedResources" />
+  </Capabilities>
+</Package>

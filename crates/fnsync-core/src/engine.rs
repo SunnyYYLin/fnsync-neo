@@ -318,6 +318,12 @@ impl SyncEngine {
                         .await
                     {
                         tracing::warn!(task_id, "initial reconcile error: {e}");
+                        let err_status = if e.is_auth_expired() {
+                            TaskStatus::AccountError
+                        } else {
+                            TaskStatus::Error
+                        };
+                        self.set_task_errored(task_id, err_status).await?;
                     } else {
                         let _ = self.store.update_task_init_sync(task_id, 1);
                         self.status
@@ -474,18 +480,54 @@ impl SyncEngine {
         } else {
             acc.si.clone()
         };
-        let conn_id = Uuid::new_v4().to_string();
+        let conn_id = fnsync_proto::event_ws::random_gensign_nonce().to_string();
+
+        let store_use_tls = self
+            .store
+            .get_setting("use_tls")
+            .ok()
+            .flatten()
+            .map(|v| v != "0")
+            .unwrap_or(self.config.use_tls);
+        let use_tls = if task.address.trim().ends_with(":5666") {
+            false
+        } else {
+            store_use_tls
+        };
+        let danger_accept_invalid_certs = self
+            .store
+            .get_setting("danger_accept_invalid_certs")
+            .ok()
+            .flatten()
+            .map(|v| v != "0")
+            .unwrap_or(self.config.danger_accept_invalid_certs);
+
         let mut ev_cfg = EventWsConfig::new(
             &task.address,
-            self.config.use_tls,
+            use_tls,
             &session_id,
             &conn_id,
         );
-        ev_cfg.danger_accept_invalid_certs = self.config.danger_accept_invalid_certs;
+        ev_cfg.danger_accept_invalid_certs = danger_accept_invalid_certs;
         ev_cfg.client_version = self.config.client_version.clone();
 
+        tracing::info!(
+            task_id = task.id,
+            address = %task.address,
+            use_tls,
+            danger_accept_invalid_certs,
+            nas_path = %task.nas_path,
+            "connecting task EventWsClient"
+        );
         let (event_ws, nas_rx) = EventWsClient::connect(ev_cfg).await?;
         let hs = event_ws.handshake().clone();
+        tracing::info!(
+            task_id = task.id,
+            nas_id = %hs.nas_id,
+            server_version = ?hs.server_version,
+            is_protobuf = hs.is_protobuf,
+            "EventWsClient handshake complete"
+        );
         let ops_hash = compute_ops_hash_normalized(&task.nas_path);
 
         let watch_resp = event_ws
@@ -513,6 +555,7 @@ impl SyncEngine {
                 Resp::Error(msg) => CoreError::SyncHttp { status: 0, message: msg },
             });
         }
+        tracing::info!(task_id = task.id, ops_hash, "CtlAddWatch succeeded");
 
         let shared_session = SharedSyncSession::new(
             event_ws.aead_ctx(),
@@ -523,8 +566,8 @@ impl SyncEngine {
         let sync_client = SyncClient::new(
             SyncClientConfig {
                 address: task.address.clone(),
-                tls: self.config.use_tls,
-                danger_accept_invalid_certs: self.config.danger_accept_invalid_certs,
+                tls: use_tls,
+                danger_accept_invalid_certs,
                 watch_root: normalize_slashes(&task.nas_path),
                 conn_id,
                 ops_hash,
@@ -643,24 +686,46 @@ impl SyncEngine {
             .get_nas_account_by_id(nas_acc_id)?
             .ok_or_else(|| CoreError::NotFound(format!("nas_account {nas_acc_id}")))?;
         let conn_type: ConnType = acc.conn_type.parse()?;
-        let mut cfg = NasClientConfig {
+        let store_use_tls = self
+            .store
+            .get_setting("use_tls")
+            .ok()
+            .flatten()
+            .map(|v| v != "0")
+            .unwrap_or(self.config.use_tls);
+        let tls = if acc.address.trim().ends_with(":5666") {
+            false
+        } else {
+            store_use_tls
+        };
+        let danger_accept_invalid_certs = self
+            .store
+            .get_setting("danger_accept_invalid_certs")
+            .ok()
+            .flatten()
+            .map(|v| v != "0")
+            .unwrap_or(self.config.danger_accept_invalid_certs);
+        let cfg = NasClientConfig {
             conn_type,
             address: acc.address.clone(),
-            tls: self.config.use_tls,
-            danger_accept_invalid_certs: self.config.danger_accept_invalid_certs,
+            tls,
+            danger_accept_invalid_certs,
             request_timeout: Duration::from_secs(30),
             keepalive_interval: Duration::from_secs(30),
         };
         if cfg.conn_type == ConnType::FnId {
             return Err(CoreError::UnsupportedFnConnect);
         }
-        cfg.conn_type = ConnType::Ip; // Direct-IP/Host client path
         let client = NasClient::new(NasClientConfig {
-            conn_type,
+            conn_type: ConnType::Ip, // Direct-IP/Host client path
             ..cfg
         })?;
-        let resp = client
-            .token_login(&acc.si, &acc.long_token, &acc.secret)
+        client.connect_ws().await?;
+        if !acc.secret.is_empty() {
+            client.set_hmac_secret(Some(acc.secret.clone())).await?;
+        }
+        let (resp, _fresh_si) = client
+            .token_login_fresh(&acc.long_token, &acc.secret)
             .await?;
         let new_lt = (!resp.long_token.is_empty()).then_some(resp.long_token.as_str());
         self.store
@@ -746,6 +811,11 @@ impl SyncEngine {
             &filter.rule().to_proto(false),
         )
         .await?;
+        tracing::info!(
+            task_id = task.id,
+            remote_count = remote_entries.len(),
+            "reconcile_task_tree fetched remote tree"
+        );
 
         let norm_root = normalize_slashes(&task.nas_path)
             .trim_end_matches('/')
@@ -881,9 +951,10 @@ impl SyncEngine {
             )
             .await;
 
+        let remote_path = join_remote_path(&task.nas_path, &rel_path);
         let res = hydrate_to_sink(
             &client,
-            &rel_path,
+            &remote_path,
             expected_size,
             base_ver,
             start_offset,
@@ -990,7 +1061,9 @@ impl SyncEngine {
             .get_base_version(&task.pc_path, &task.nas_path, &old_rel)?
             .map(|b| b.server_version);
 
-        match rename_remote(&client, &old_rel, &new_rel, base_ver).await {
+        let old_remote = join_remote_path(&task.nas_path, &old_rel);
+        let new_remote = join_remote_path(&task.nas_path, &new_rel);
+        match rename_remote(&client, &old_remote, &new_remote, base_ver).await {
             Ok(_) => {
                 self.store.rename_base_version_prefix(
                     &task.pc_path,
@@ -1028,7 +1101,8 @@ impl SyncEngine {
                     "remote rename source missing on NAS; uploading new path"
                 );
                 if new_path.is_file() {
-                    let _ = upload_file(&client, new_path, &new_rel, UploadOptions::default()).await?;
+                    let _ = upload_file(&client, new_path, &new_remote, UploadOptions::default())
+                        .await?;
                 }
                 Ok(())
             }
@@ -1117,9 +1191,10 @@ impl SyncEngine {
             match command {
                 MenuCommand::Download => {
                     if let Ok(client) = self.require_sync_client(task.id).await {
+                        let remote_path = join_remote_path(&task.nas_path, &rel_path);
                         let _ = download_to_file(
                             &client,
-                            &rel_path,
+                            &remote_path,
                             path,
                             DownloadOptions::default(),
                             None,
@@ -1299,7 +1374,8 @@ async fn handle_local_batch(
                     let base = store.get_base_version(&task.pc_path, &task.nas_path, &rel_path)?;
                     let size = base.as_ref().and_then(|b| b.local_size).unwrap_or(0) as u64;
                     let ver = base.as_ref().map(|b| b.server_version);
-                    let _ = delete_remote(client, &rel_path, size, ver).await?;
+                    let remote_path = join_remote_path(&task.nas_path, &rel_path);
+                    let _ = delete_remote(client, &remote_path, size, ver).await?;
                     store.delete_base_version(&task.pc_path, &task.nas_path, &rel_path)?;
                 }
             }
@@ -1317,10 +1393,12 @@ async fn handle_local_batch(
                     let base = store.get_base_version(&task.pc_path, &task.nas_path, &src_rel_path)?;
                     let dst_full = pc_root.join(dst_rel_path.replace('/', "\\"));
                     let src_full = pc_root.join(src_rel_path.replace('/', "\\"));
+                    let src_remote = join_remote_path(&task.nas_path, &src_rel_path);
+                    let dst_remote = join_remote_path(&task.nas_path, &dst_rel_path);
                     if rename_remote(
                         client,
-                        &src_rel_path,
-                        &dst_rel_path,
+                        &src_remote,
+                        &dst_remote,
                         base.as_ref().map(|b| b.server_version),
                     )
                     .await
@@ -1381,7 +1459,7 @@ async fn handle_nas_event_batch(
                 if c.is_dir {
                     echo.suppress(&rel);
                     tokio::fs::create_dir_all(&local_path).await?;
-                    if task.open_cloud != 0 {
+                    if task.open_cloud != 0 && !cf_hook.is_isolated() {
                         let node_id = ensure_node_uuid(store, task.id, &rel, NodeType::Dir)?;
                         let _ = cf_hook
                             .create_placeholder(PlaceholderCreateRequest {
@@ -1398,7 +1476,7 @@ async fn handle_nas_event_batch(
                             })
                             .await?;
                     }
-                } else if task.open_cloud != 0 {
+                } else if task.open_cloud != 0 && !cf_hook.is_isolated() {
                     echo.suppress(&rel);
                     let node_id = ensure_node_uuid(store, task.id, &rel, NodeType::File)?;
                     let _ = cf_hook
@@ -1447,7 +1525,7 @@ async fn handle_nas_event_batch(
                     continue;
                 }
                 let local_path = pc_root.join(rel.replace('/', "\\"));
-                if task.open_cloud != 0 {
+                if task.open_cloud != 0 && !cf_hook.is_isolated() {
                     if let Some(ph) = cf_hook.get_placeholder_state(&local_path).await? {
                         if ph.is_placeholder && !ph.hydrated && ph.pin_state != CfPinState::Pinned {
                             if let Some(node) = store.get_node_by_rel_path(task.id, &rel)? {
@@ -1559,7 +1637,7 @@ async fn execute_three_way_action(
             if local_meta.is_none() {
                 echo.suppress(rel_path);
                 tokio::fs::create_dir_all(&local_path).await?;
-                if task.open_cloud != 0 {
+                if task.open_cloud != 0 && !cf_hook.is_isolated() {
                     let node_id = ensure_node_uuid(store, task.id, rel_path, NodeType::Dir)?;
                     let _ = cf_hook
                         .create_placeholder(PlaceholderCreateRequest {
@@ -1593,7 +1671,7 @@ async fn execute_three_way_action(
         }
         ThreeWayAction::Download => {
             if let Some(rm) = remote_meta {
-                if task.open_cloud != 0 && local_meta.is_none() {
+                if task.open_cloud != 0 && !cf_hook.is_isolated() && local_meta.is_none() {
                     echo.suppress(rel_path);
                     let node_id = ensure_node_uuid(store, task.id, rel_path, NodeType::File)?;
                     let _ = cf_hook
@@ -1632,7 +1710,8 @@ async fn execute_three_way_action(
         ThreeWayAction::DeleteRemote => {
             let sz = base.and_then(|b| b.local_size).unwrap_or(0) as u64;
             let bv = base.map(|b| b.server_version);
-            let _ = delete_remote(client, rel_path, sz, bv).await?;
+            let remote_path = join_remote_path(&task.nas_path, rel_path);
+            let _ = delete_remote(client, &remote_path, sz, bv).await?;
             store.delete_base_version(&task.pc_path, &task.nas_path, rel_path)?;
             Ok(())
         }
@@ -1677,10 +1756,11 @@ async fn execute_upload(
         .unwrap_or_else(|| rel_path.to_string());
 
     status.increment_processing(task.id, local_meta.size).await;
+    let remote_path = join_remote_path(&task.nas_path, rel_path);
     let outcome = upload_file(
         client,
         local_path,
-        rel_path,
+        &remote_path,
         UploadOptions {
             sync_base_version: base.map(|b| b.server_version),
             path_generation: 0,
@@ -1766,9 +1846,10 @@ async fn execute_download(
 
     echo.suppress(rel_path);
     status.increment_processing(task.id, remote_meta.size).await;
+    let remote_path = join_remote_path(&task.nas_path, rel_path);
     let res = download_to_file(
         client,
-        rel_path,
+        &remote_path,
         local_path,
         DownloadOptions {
             expected_size: Some(remote_meta.size),
@@ -1959,6 +2040,31 @@ fn ensure_node_uuid(
         }
     }
     Ok(ROOT_NODE_ID.to_string())
+}
+
+fn join_remote_path(nas_root: &str, rel_path: &str) -> String {
+    let root = normalize_slashes(nas_root).trim_end_matches('/').to_string();
+    let norm_rel = normalize_slashes(rel_path);
+    let trimmed = norm_rel.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." || trimmed == root {
+        return root;
+    }
+    if let Some(rest) = trimmed.strip_prefix(&format!("{root}/")) {
+        let r = rest.trim_matches('/');
+        return if r.is_empty() {
+            root
+        } else {
+            format!("{root}/{r}")
+        };
+    }
+    let clean_rel = trimmed.trim_start_matches('/');
+    if root.is_empty() {
+        clean_rel.to_string()
+    } else if clean_rel.is_empty() {
+        root
+    } else {
+        format!("{root}/{clean_rel}")
+    }
 }
 
 fn strip_watch_root(norm_root: &str, remote_path: &str) -> String {

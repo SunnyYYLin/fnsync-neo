@@ -130,6 +130,11 @@ impl HydrationSink for MemoryHydrationSink {
 /// or headless test environments can use [`NoopCloudFilesHook`].
 #[async_trait]
 pub trait CloudFilesHook: Send + Sync {
+    /// Returns `true` when running in isolated test mode (no Windows SyncRoot registration).
+    fn is_isolated(&self) -> bool {
+        false
+    }
+
     /// Registers a task's sync root with Windows StorageProvider / Cloud Files.
     async fn register_sync_root(&self, task: &Task) -> CoreResult<()>;
 

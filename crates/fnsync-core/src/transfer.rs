@@ -232,12 +232,17 @@ pub async fn download_to_file(
         }
 
         let staging = staging_path_for(local_path);
-        let mut patched = Vec::new();
-        rsync_apply(&local_bytes, &diff_resp.delta_bytes, &mut patched)
-            .map_err(|e| CoreError::Rsync(format!("fast_rsync apply failed: {e}")))?;
-
-        let written = patched.len() as u64;
-        tokio::fs::write(&staging, &patched).await?;
+        let used_rsync = if diff_resp.is_raw_full {
+            tokio::fs::write(&staging, &diff_resp.delta_bytes).await?;
+            false
+        } else {
+            let mut patched = Vec::new();
+            rsync_apply(&local_bytes, &diff_resp.delta_bytes, &mut patched)
+                .map_err(|e| CoreError::Rsync(format!("fast_rsync apply failed: {e}")))?;
+            tokio::fs::write(&staging, &patched).await?;
+            true
+        };
+        let written = tokio::fs::metadata(&staging).await?.len();
         apply_remote_timestamps(&staging, diff_resp.meta.fmtime)?;
         atomic_replace_file(&staging, local_path).await?;
 
@@ -250,7 +255,7 @@ pub async fn download_to_file(
             fctime_secs: diff_resp.meta.fctime,
             bytes_written: written,
             no_diff: false,
-            used_rsync: true,
+            used_rsync,
         });
     }
 
@@ -357,6 +362,8 @@ pub async fn hydrate_to_sink(
     let meta = stream_resp.meta.clone();
     let total_expected = meta.origin_len.unwrap_or(expected_size);
     let mut offset = meta.content_offset.unwrap_or(start_offset);
+    let mut stream_pos = 0u64;
+    let skip_leading = start_offset > 0 && meta.content_offset.is_none() && stream_resp.status != 206;
     let mut stream = stream_resp.response.bytes_stream();
 
     while let Some(chunk_res) = stream.next().await {
@@ -370,11 +377,24 @@ pub async fn hydrate_to_sink(
         };
         client.bandwidth().download.acquire(chunk.len()).await;
         client.bandwidth().meter.add_rx(chunk.len() as u64);
-        if let Err(e) = sink.write_chunk(offset, &chunk).await {
+
+        let chunk_start = stream_pos;
+        stream_pos += chunk.len() as u64;
+        let slice = if skip_leading && chunk_start < start_offset {
+            let skip = (start_offset - chunk_start) as usize;
+            if skip >= chunk.len() {
+                continue;
+            }
+            &chunk[skip..]
+        } else {
+            &chunk[..]
+        };
+
+        if let Err(e) = sink.write_chunk(offset, slice).await {
             let _ = sink.abort(&e.to_string()).await;
             return Err(e);
         }
-        offset += chunk.len() as u64;
+        offset += slice.len() as u64;
         if let Some(cb) = progress_cb {
             cb(offset, total_expected.max(offset));
         }
@@ -432,11 +452,23 @@ pub async fn rename_remote(
     client.rename(src_path, dst_path, base_version).await
 }
 
-/// Ensures a remote directory chain exists by calling `GET /sync/gendir` for each segment.
+/// Ensures a remote directory chain exists by calling `GET /sync/gendir` for each segment
+/// prefixed with `client.watch_root()`.
 pub async fn ensure_remote_dir_chain(client: &SyncClient, rel_dir: &str) -> CoreResult<()> {
+    let root = normalize_slashes(client.watch_root())
+        .trim_end_matches('/')
+        .to_string();
     let norm = normalize_slashes(rel_dir);
-    let mut acc = String::new();
-    for seg in norm.split('/').filter(|s| !s.is_empty() && *s != ".") {
+    let trimmed = norm.trim_end_matches('/');
+    let rel = if trimmed == root {
+        ""
+    } else if let Some(rest) = trimmed.strip_prefix(&format!("{root}/")) {
+        rest
+    } else {
+        trimmed.trim_start_matches('/')
+    };
+    let mut acc = root;
+    for seg in rel.split('/').filter(|s| !s.is_empty() && *s != ".") {
         if !acc.is_empty() {
             acc.push('/');
         }

@@ -18,8 +18,9 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use fnsync_core::{
-    normalize_direct_address, settings_to_map, travel_folder_layer, CoreError, EngineEvent,
-    NasAccountCreate, NasClient, NasClientConfig, Store, SyncEngine,
+    normalize_direct_address, resolve_direct_target, settings_to_map, travel_folder_layer,
+    CoreError, EngineEvent, LoginOutcome, LoginSuccess, NasAccountCreate, NasClient,
+    NasClientConfig, Store, SyncEngine, TwoFactorChallenge,
 };
 use fnsync_proto::models::{
     ConnType, FilterRule, FolderLayerInfo, GetLogsParams, GlobalTasksStatus, NasAccount,
@@ -38,6 +39,17 @@ use crate::logging::recent_runtime_logs;
 
 const INDEX_HTML: &str = include_str!("ui.html");
 
+/// Pending 2FA verification session waiting for the user's 6-digit TOTP/OTP code.
+pub struct Pending2faSession {
+    pub client: Arc<NasClient>,
+    pub challenge: TwoFactorChallenge,
+    pub conn_type: ConnType,
+    pub address: String,
+    pub username: String,
+    pub use_tls: bool,
+    pub danger_accept_invalid_certs: bool,
+}
+
 /// Shared state for all `axum` API handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -45,6 +57,7 @@ pub struct AppState {
     pub store: Store,
     pub config: RuntimeConfig,
     pub nas_clients: Arc<RwLock<HashMap<i64, Arc<NasClient>>>>,
+    pub pending_2fa: Arc<RwLock<HashMap<String, Arc<Pending2faSession>>>>,
     pub bind_addr: Arc<OnceLock<SocketAddr>>,
     pub shutdown_notify: Arc<Notify>,
 }
@@ -62,6 +75,7 @@ impl AppState {
             store,
             config,
             nas_clients: Arc::new(RwLock::new(HashMap::new())),
+            pending_2fa: Arc::new(RwLock::new(HashMap::new())),
             bind_addr: Arc::new(OnceLock::new()),
             shutdown_notify,
         }
@@ -83,6 +97,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/status", get(get_status))
         .route("/api/events", get(sse_events))
         .route("/api/login", post(post_login))
+        .route("/api/login/verify-2fa", post(post_verify_2fa))
         .route("/api/logout", post(post_logout))
         .route("/api/accounts", get(get_accounts))
         .route("/api/nas/ls", get(get_nas_ls))
@@ -466,44 +481,293 @@ async fn post_login(
         ));
     }
 
-    let normalized_addr =
-        normalize_direct_address(&req.address, req.use_tls).map_err(ApiError::from_core)?;
-    let cfg = NasClientConfig {
+    let (primary_addr, primary_tls, scheme_explicit) =
+        resolve_direct_target(&req.address, req.use_tls).map_err(ApiError::from_core)?;
+
+    tracing::info!(
+        address = %primary_addr,
+        tls = primary_tls,
+        insecure = req.danger_accept_invalid_certs,
+        "connecting to NAS direct endpoint"
+    );
+
+    let (client, active_addr, active_tls) = match connect_nas_client_with_fallback(
         conn_type,
-        address: normalized_addr.clone(),
-        tls: req.use_tls,
-        danger_accept_invalid_certs: req.danger_accept_invalid_certs,
+        &req.address,
+        primary_addr,
+        primary_tls,
+        scheme_explicit,
+        req.danger_accept_invalid_certs,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::warn!(error = %err, "NAS WebSocket connect failed");
+            return Err(ApiError::from_core(err));
+        }
+    };
+
+    let outcome = match client
+        .login_password(req.username.trim(), &req.password)
+        .await
+    {
+        Ok(o) => o,
+        Err(err) => {
+            tracing::warn!(address = %active_addr, error = %err, "NAS user.login failed");
+            return Err(ApiError::from_core(err));
+        }
+    };
+
+    match outcome {
+        LoginOutcome::TwoFactorRequired(challenge) => {
+            let challenge_id = Uuid::new_v4().to_string();
+            let host_name = challenge.host_name.clone();
+            let secure_email = challenge.secure_email.clone();
+            let is_bound = challenge.is_bound;
+            let is_enforced = challenge.is_enforced;
+            tracing::info!(
+                address = %active_addr,
+                is_bound,
+                is_enforced,
+                "NAS requires 2FA verification"
+            );
+            state.pending_2fa.write().await.insert(
+                challenge_id.clone(),
+                Arc::new(Pending2faSession {
+                    client: Arc::new(client),
+                    challenge,
+                    conn_type,
+                    address: active_addr.clone(),
+                    username: req.username.trim().to_string(),
+                    use_tls: active_tls,
+                    danger_accept_invalid_certs: req.danger_accept_invalid_certs,
+                }),
+            );
+            Ok(Json(json!({
+                "ok": true,
+                "twofa_required": true,
+                "challenge_id": challenge_id,
+                "host_name": host_name,
+                "secure_email": secure_email,
+                "is_bound": is_bound,
+                "is_enforced": is_enforced,
+                "address": active_addr,
+                "use_tls": active_tls,
+            })))
+        }
+        LoginOutcome::Success(login) => {
+            let account = finalize_login_account(
+                &state,
+                Arc::new(client),
+                login,
+                conn_type,
+                active_addr,
+                req.username.trim().to_string(),
+                active_tls,
+                req.danger_accept_invalid_certs,
+            )
+            .await?;
+            Ok(Json(json!({
+                "ok": true,
+                "twofa_required": false,
+                "account": AccountView::from(account),
+            })))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Verify2faRequest {
+    challenge_id: String,
+    code: String,
+    #[serde(default = "default_true")]
+    trust_device: bool,
+}
+
+async fn post_verify_2fa(
+    State(state): State<AppState>,
+    Json(req): Json<Verify2faRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if req.challenge_id.trim().is_empty() || req.code.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "challenge_id and verification code are required",
+        ));
+    }
+    let session = state
+        .pending_2fa
+        .read()
+        .await
+        .get(req.challenge_id.trim())
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("2FA challenge expired or not found"))?;
+
+    tracing::info!(
+        address = %session.address,
+        trust_device = req.trust_device,
+        "submitting 2FA verification code"
+    );
+
+    let login = match session
+        .client
+        .verify_login_2fa(&session.challenge, req.code.trim(), req.trust_device)
+        .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            tracing::warn!(address = %session.address, error = %err, "NAS 2FA verify failed");
+            return Err(ApiError::from_core(err));
+        }
+    };
+
+    state
+        .pending_2fa
+        .write()
+        .await
+        .remove(req.challenge_id.trim());
+
+    let account = finalize_login_account(
+        &state,
+        Arc::clone(&session.client),
+        login,
+        session.conn_type,
+        session.address.clone(),
+        session.username.clone(),
+        session.use_tls,
+        session.danger_accept_invalid_certs,
+    )
+    .await?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "twofa_required": false,
+        "account": AccountView::from(account),
+    })))
+}
+
+async fn connect_nas_client_with_fallback(
+    conn_type: ConnType,
+    raw_input: &str,
+    primary_addr: String,
+    primary_tls: bool,
+    scheme_explicit: bool,
+    danger_accept_invalid_certs: bool,
+) -> Result<(NasClient, String, bool), CoreError> {
+    let primary_cfg = NasClientConfig {
+        conn_type,
+        address: primary_addr.clone(),
+        tls: primary_tls,
+        danger_accept_invalid_certs,
         request_timeout: Duration::from_secs(20),
         keepalive_interval: Duration::from_secs(30),
     };
-    let client = NasClient::new(cfg).map_err(ApiError::from_core)?;
+    let primary_client = NasClient::new(primary_cfg)?;
+    let _ = primary_client.probe_sync_server().await;
+    match primary_client.connect_ws().await {
+        Ok(()) => Ok((primary_client, primary_addr, primary_tls)),
+        Err(first_err) if !scheme_explicit => {
+            let fallback_tls = !primary_tls;
+            let trimmed = raw_input.trim().trim_end_matches('/');
+            let has_port = if trimmed.starts_with('[') {
+                trimmed.contains("]:")
+            } else {
+                trimmed.matches(':').count() == 1
+            };
+            let fallback_addr = if has_port {
+                primary_addr.clone()
+            } else {
+                normalize_direct_address(trimmed, fallback_tls)?
+            };
+            tracing::warn!(
+                primary = %primary_addr,
+                primary_tls,
+                fallback = %fallback_addr,
+                fallback_tls,
+                error = %first_err,
+                "primary NAS WS connect failed, retrying fallback scheme"
+            );
+            let fb_cfg = NasClientConfig {
+                conn_type,
+                address: fallback_addr.clone(),
+                tls: fallback_tls,
+                danger_accept_invalid_certs,
+                request_timeout: Duration::from_secs(20),
+                keepalive_interval: Duration::from_secs(30),
+            };
+            let fb_client = NasClient::new(fb_cfg)?;
+            let _ = fb_client.probe_sync_server().await;
+            match fb_client.connect_ws().await {
+                Ok(()) => Ok((fb_client, fallback_addr, fallback_tls)),
+                Err(second_err) => Err(CoreError::InvalidState(format!(
+                    "primary ({primary_addr} tls={primary_tls}): {first_err}; fallback ({fallback_addr} tls={fallback_tls}): {second_err}"
+                ))),
+            }
+        }
+        Err(first_err) => Err(first_err),
+    }
+}
 
-    // Probe is advisory (some LAN/test servers may only expose /websocket?type=main).
-    let _ = client.probe_sync_server().await;
-    client.connect_ws().await.map_err(ApiError::from_core)?;
+#[allow(clippy::too_many_arguments)]
+async fn finalize_login_account(
+    state: &AppState,
+    client: Arc<NasClient>,
+    login: LoginSuccess,
+    conn_type: ConnType,
+    normalized_addr: String,
+    username: String,
+    use_tls: bool,
+    danger_accept_invalid_certs: bool,
+) -> Result<NasAccount, ApiError> {
+    let nas_info = match client.fetch_nas_info(Some(&login.decrypted_secret)).await {
+        Ok(info) => info,
+        Err(err) => {
+            tracing::warn!(
+                address = %normalized_addr,
+                error = %err,
+                "fetch_nas_info failed; falling back to login response metadata"
+            );
+            if login.resp.machine_id.is_empty() {
+                return Err(ApiError::from_core(err));
+            }
+            fnsync_proto::auth::NasInfo {
+                machine_id: login.resp.machine_id.clone(),
+                host_name: login.resp.host_name.clone(),
+                uid: login.resp.uid.unwrap_or(1000),
+                trim_version: String::new(),
+                os_edition: None,
+            }
+        }
+    };
 
-    let login = client
-        .login_password(req.username.trim(), &req.password)
-        .await
-        .map_err(ApiError::from_core)?;
-    let nas_info = client
-        .fetch_nas_info(Some(&login.decrypted_secret))
-        .await
-        .map_err(ApiError::from_core)?;
-
-    let uid = login.resp.uid.or(Some(nas_info.uid)).unwrap_or(1000);
+    let machine_id = if nas_info.machine_id.is_empty() {
+        if login.resp.machine_id.is_empty() {
+            normalized_addr.clone()
+        } else {
+            login.resp.machine_id.clone()
+        }
+    } else {
+        nas_info.machine_id.clone()
+    };
+    let host_name = if !nas_info.host_name.is_empty() {
+        nas_info.host_name.clone()
+    } else if !login.resp.host_name.is_empty() {
+        login.resp.host_name.clone()
+    } else {
+        normalized_addr.clone()
+    };
+    let uid = login.resp.uid.unwrap_or(nas_info.uid);
     let computer_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "FnSync-ARM64".into());
 
     let acc_id = if let Some(existing) = state
         .store
-        .get_nas_account_by_nas_id(&nas_info.machine_id)
+        .get_nas_account_by_nas_id(&machine_id)
         .map_err(ApiError::from_core)?
     {
         state
             .store
             .update_nas_account_by_auth(
                 existing.id,
-                req.username.trim(),
+                &username,
                 &login.resp.token,
                 &login.resp.long_token,
                 &login.decrypted_secret,
@@ -519,15 +783,11 @@ async fn post_login(
         state
             .store
             .insert_nas_account(&NasAccountCreate {
-                nas_id: nas_info.machine_id.clone(),
+                nas_id: machine_id,
                 uid,
-                nas_name: if nas_info.host_name.is_empty() {
-                    normalized_addr.clone()
-                } else {
-                    nas_info.host_name.clone()
-                },
+                nas_name: host_name,
                 address: normalized_addr.clone(),
-                username: req.username.trim().to_string(),
+                username,
                 conn_type: conn_type.as_str().to_string(),
                 secret_data: String::new(),
                 long_token: login.resp.long_token.clone(),
@@ -543,31 +803,23 @@ async fn post_login(
             .map_err(ApiError::from_core)?
     };
 
-    let _ = state.store.set_setting(
-        "use_tls",
-        if req.use_tls { "1" } else { "0" },
-    );
+    let _ = state
+        .store
+        .set_setting("use_tls", if use_tls { "1" } else { "0" });
     let _ = state.store.set_setting(
         "danger_accept_invalid_certs",
-        if req.danger_accept_invalid_certs { "1" } else { "0" },
+        if danger_accept_invalid_certs { "1" } else { "0" },
     );
 
-    state
-        .nas_clients
-        .write()
-        .await
-        .insert(acc_id, Arc::new(client));
+    state.nas_clients.write().await.insert(acc_id, client);
 
-    let account = state
+    tracing::info!(acc_id, address = %normalized_addr, "NAS account connected");
+
+    state
         .store
         .get_nas_account_by_id(acc_id)
         .map_err(ApiError::from_core)?
-        .ok_or_else(|| ApiError::not_found("created account missing"))?;
-
-    Ok(Json(json!({
-        "ok": true,
-        "account": AccountView::from(account),
-    })))
+        .ok_or_else(|| ApiError::not_found("created account missing"))
 }
 
 #[derive(Deserialize)]
@@ -619,7 +871,7 @@ async fn get_or_connect_nas_client(
     state: &AppState,
     nas_acc_id: i64,
 ) -> Result<(Arc<NasClient>, NasAccount), ApiError> {
-    let acc = state
+    let mut acc = state
         .store
         .get_nas_account_by_id(nas_acc_id)
         .map_err(ApiError::from_core)?
@@ -664,13 +916,22 @@ async fn get_or_connect_nas_client(
             .set_hmac_secret(Some(acc.secret.clone()))
             .await
             .map_err(ApiError::from_core)?;
-        if !acc.long_token.is_empty() && !acc.si.is_empty() {
-            if let Ok(resp) = client
-                .token_login(&acc.si, &acc.long_token, &acc.secret)
+        if !acc.long_token.is_empty() {
+            match client
+                .token_login_fresh(&acc.long_token, &acc.secret)
                 .await
             {
-                let lt = (!resp.long_token.is_empty()).then_some(resp.long_token.as_str());
-                let _ = state.store.update_nas_tokens(acc.id, &resp.token, lt);
+                Ok((resp, _fresh_si)) => {
+                    let lt = (!resp.long_token.is_empty()).then_some(resp.long_token.as_str());
+                    let _ = state.store.update_nas_tokens(acc.id, &resp.token, lt);
+                    acc.token = resp.token;
+                    if !resp.long_token.is_empty() {
+                        acc.long_token = resp.long_token;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(acc_id = acc.id, error = %e, "NAS token_login_fresh failed on reconnect");
+                }
             }
         }
     }
@@ -711,26 +972,29 @@ async fn get_nas_ls(
     if req_path.is_empty() || req_path == "/" {
         let mut items: Vec<NasFsItem> = Vec::new();
         if let Ok(ls_dir) = client.file_ls_dir(secret).await {
-            collect_nas_items(&ls_dir, &mut items, "storage", true);
+            collect_nas_items(&ls_dir, None, acc.uid, &mut items, "storage", true);
         }
         if let Ok(stor) = client.get_user_storage(secret).await {
             collect_storage_roots(&stor, acc.uid, &mut items);
         }
         if let Ok(team) = client.file_team_ls_dir(secret).await {
-            collect_nas_items(&team, &mut items, "team", true);
+            collect_nas_items(&team, None, acc.uid, &mut items, "team", true);
         }
         dedup_nas_items(&mut items);
-        return Ok(Json(json!({ "path": "/", "items": items })));
+        return Ok(Json(json!({ "path": "/", "parent": "", "items": items })));
     }
 
+    let norm_req = format!("/{}", req_path.trim_matches('/'));
+    let rpc_path = norm_req.trim_start_matches('/');
     let resp = client
-        .file_ls(req_path, secret)
+        .file_ls(rpc_path, secret)
         .await
         .map_err(ApiError::from_core)?;
     let mut items: Vec<NasFsItem> = Vec::new();
-    collect_nas_items(&resp, &mut items, "ls", false);
+    collect_nas_items(&resp, Some(&norm_req), acc.uid, &mut items, "ls", false);
     dedup_nas_items(&mut items);
-    Ok(Json(json!({ "path": req_path, "items": items })))
+    let parent = compute_nas_parent(&norm_req);
+    Ok(Json(json!({ "path": norm_req, "parent": parent, "items": items })))
 }
 
 #[derive(Deserialize)]
@@ -815,7 +1079,11 @@ async fn get_local_ls(Query(q): Query<LocalLsQuery>) -> Result<Json<Value>, ApiE
         }
     }
     items.sort_by_key(|a| a.name.to_lowercase());
-    Ok(Json(json!({ "path": raw, "items": items })))
+    let parent = dir
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(Json(json!({ "path": raw, "parent": parent, "items": items })))
 }
 
 // ---------------------------------------------------------------------------
@@ -1158,9 +1426,9 @@ async fn get_task_remote_folders(
         format!("{norm_root}/{norm_parent}")
     };
 
-    if let Ok(resp) = client.file_ls(&target, secret).await {
+    if let Ok(resp) = client.file_ls(target.trim_start_matches('/'), secret).await {
         let mut items = Vec::new();
-        collect_nas_items(&resp, &mut items, "ls", false);
+        collect_nas_items(&resp, Some(&target), acc.uid, &mut items, "ls", false);
         let layers = items
             .into_iter()
             .filter(|i| i.is_dir)
@@ -1390,7 +1658,30 @@ fn collect_storage_roots(val: &Value, uid: u64, out: &mut Vec<NasFsItem>) {
     }
 }
 
-fn collect_nas_items(val: &Value, out: &mut Vec<NasFsItem>, source: &str, force_dir: bool) {
+fn compute_nas_parent(norm_path: &str) -> String {
+    let trimmed = norm_path.trim_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed.rsplit_once('/') {
+        Some((p, _)) if !p.is_empty() => format!("/{p}"),
+        _ => "/".to_string(),
+    }
+}
+
+fn json_flag_true(v: &Value) -> bool {
+    v.as_bool()
+        .unwrap_or_else(|| v.as_i64().is_some_and(|n| n != 0))
+}
+
+fn collect_nas_items(
+    val: &Value,
+    parent_path: Option<&str>,
+    uid: u64,
+    out: &mut Vec<NasFsItem>,
+    source: &str,
+    force_dir: bool,
+) {
     let arr_opt = val
         .get("files")
         .or_else(|| val.get("list"))
@@ -1401,35 +1692,60 @@ fn collect_nas_items(val: &Value, out: &mut Vec<NasFsItem>, source: &str, force_
         return;
     };
     for item in arr {
-        let path = item
+        let raw_path = item
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .to_string();
+            .trim();
         let name = item
             .get("name")
             .and_then(|v| v.as_str())
             .map(ToString::to_string)
             .unwrap_or_else(|| {
-                path.rsplit('/')
+                raw_path
+                    .rsplit('/')
                     .next()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&path)
+                    .unwrap_or(raw_path)
                     .to_string()
             });
+        let path = if !raw_path.is_empty() {
+            if raw_path.starts_with('/') {
+                raw_path.to_string()
+            } else {
+                format!("/{raw_path}")
+            }
+        } else if name.is_empty() {
+            String::new()
+        } else if source == "team" {
+            let v = item.get("v").and_then(|x| x.as_i64()).unwrap_or(1);
+            format!("/vol{v}/@team/{name}")
+        } else if let Some(parent) = parent_path {
+            let base = parent.trim_end_matches('/');
+            if base.is_empty() {
+                format!("/{name}")
+            } else {
+                format!("{base}/{name}")
+            }
+        } else if let Some(v) = item.get("v").and_then(|x| x.as_i64()) {
+            format!("/vol{v}/{uid}/{name}")
+        } else {
+            format!("/{name}")
+        };
+
         if path.is_empty() && name.is_empty() {
             continue;
         }
         let is_dir = force_dir
             || item
-                .get("isDir")
+                .get("dir")
+                .or_else(|| item.get("isDir"))
                 .or_else(|| item.get("is_dir"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| {
-                    item.get("type")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|t| t.eq_ignore_ascii_case("dir") || t.eq_ignore_ascii_case("folder"))
-                });
+                .is_some_and(json_flag_true)
+            || item
+                .get("type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.eq_ignore_ascii_case("dir") || t.eq_ignore_ascii_case("folder"));
         let size = item
             .get("size")
             .or_else(|| item.get("fileSize"))

@@ -11,7 +11,7 @@ use hmac::{Hmac, Mac};
 use prost::Message;
 use rand::rngs::OsRng;
 use rand::RngCore;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
 
 use crate::error::ProtoError;
@@ -70,12 +70,14 @@ pub enum JsonV1WsAction {
 
 /// Computes `gensign` plaintext token for a given `session_id`, `path`, `nonce`, and `timestamp_ms`.
 ///
-/// Format (`03` §3.1):
-/// - HMAC input: `Fb93ZNftshbftT9143nbFtf8Md_<path>_<nonce>_<timestamp_ms>_<session_id>`
+/// Format (`03` §3.1, verified at `0x140fef3e0` -> `0x140a43ff0`):
+/// - `sid_sha = lowercase_hex(SHA256(session_id))`
+/// - HMAC input: `Fb93ZNftshbftT9143nbFtf8Md_<path>_<nonce>_<timestamp_ms>_<sid_sha>`
 /// - HMAC key: `"zF01TfcmzRhmcs3qlzk4zh36nC"`
 /// - Output: `nonce=<nonce>&timestamp=<timestamp_ms>&sign=<lowercase_hex_hmac_sha256>`
 pub fn gensign_with(session_id: &str, path: &str, nonce: u64, timestamp_ms: u128) -> String {
-    let hmac_input = format!("{GENSIGN_PREFIX}{path}_{nonce}_{timestamp_ms}_{session_id}");
+    let sid_sha = to_lowercase_hex(&Sha256::digest(session_id.as_bytes()));
+    let hmac_input = format!("{GENSIGN_PREFIX}{path}_{nonce}_{timestamp_ms}_{sid_sha}");
     let mut mac =
         <HmacSha256 as Mac>::new_from_slice(GENSIGN_HMAC_KEY).expect("26-byte HMAC key is always valid");
     mac.update(hmac_input.as_bytes());

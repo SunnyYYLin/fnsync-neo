@@ -483,22 +483,22 @@ pub struct FileEventRename {
     pub fmtime: Option<u64>,
 }
 
-/// Directory node returned by `POST /sync/travel`.
+/// Directory node returned by `POST /sync/travel` (tags verified from `FUN_1417793b0`).
 #[derive(Clone, PartialEq, Message)]
 pub struct TravelDirAttr {
-    /// Child entries (files and subdirectories).
-    #[prost(message, repeated, tag = "1")]
-    pub dirs: Vec<TravelNode>,
-    /// Creation timestamp (Unix seconds inferred).
-    #[prost(uint64, optional, tag = "2")]
-    pub ct: Option<u64>,
-    /// Modification timestamp (Unix seconds inferred).
-    #[prost(uint64, optional, tag = "3")]
-    pub mt: Option<u64>,
-    /// Directory path.
-    #[prost(string, tag = "4")]
+    /// Directory path (tag 1).
+    #[prost(string, tag = "1")]
     pub path: String,
-    /// Tombstone flag.
+    /// Child entries (files and subdirectories, tag 2).
+    #[prost(message, repeated, tag = "2")]
+    pub dirs: Vec<TravelNode>,
+    /// Creation timestamp (Unix seconds inferred, tag 3).
+    #[prost(uint64, optional, tag = "3")]
+    pub ct: Option<u64>,
+    /// Modification timestamp (Unix seconds inferred, tag 4).
+    #[prost(uint64, optional, tag = "4")]
+    pub mt: Option<u64>,
+    /// Tombstone flag (tag 5).
     #[prost(bool, tag = "5")]
     pub deleted: bool,
 }

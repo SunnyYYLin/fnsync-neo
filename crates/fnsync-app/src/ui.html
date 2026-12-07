@@ -166,6 +166,23 @@
     max-width: 380px;
   }
   .toast.err { border-left-color: var(--err); }
+  .alert-err {
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(239,68,68,.45);
+    background: rgba(239,68,68,.12);
+    color: var(--err);
+    font-size: 12px;
+    word-break: break-word;
+  }
+  .twofa-box {
+    margin-top: 14px;
+    padding: 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(59,130,246,.45);
+    background: rgba(59,130,246,.08);
+  }
   .modal-backdrop {
     position: fixed;
     inset: 0;
@@ -188,12 +205,22 @@
     box-shadow: var(--shadow);
   }
   .browser-list {
-    max-height: 210px;
+    max-height: 280px;
     overflow: auto;
     border: 1px solid var(--border);
     border-radius: 8px;
     background: var(--bg-input);
     padding: 4px;
+  }
+  .browser-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    padding: 6px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 4px;
+    font-size: 12px;
   }
   .browser-item {
     display: flex;
@@ -269,10 +296,10 @@
       <div class="grid-2">
         <div class="card">
           <h3 style="margin-top:0;">Direct-IP / EasyTier NAS Login</h3>
-          <form onsubmit="submitLogin(event)">
+          <form id="loginForm" onsubmit="submitLogin(event)">
             <div class="field">
-              <label>NAS IP / Hostname (e.g. 10.144.0.10:5667 or 192.168.1.50)</label>
-              <input id="loginAddress" required placeholder="10.x.x.x:5667" />
+              <label>NAS IP / Hostname (e.g. 10.126.x.x:5667 HTTPS or :5666 HTTP)</label>
+              <input id="loginAddress" required placeholder="10.126.x.x or 10.126.x.x:5667" oninput="onAddressInput()" />
             </div>
             <div class="row">
               <div class="field">
@@ -295,6 +322,22 @@
             <label class="checkbox-row"><input id="loginInsecure" type="checkbox" checked /> Accept self-signed LAN/EasyTier TLS certs</label>
             <button id="loginBtn" class="btn primary" type="submit">Connect &amp; Sign In</button>
           </form>
+          <div id="twofaBox" class="twofa-box hidden">
+            <div style="font-weight:600;margin-bottom:6px;">Two-Factor Authentication (2FA)</div>
+            <div id="twofaHint" class="muted" style="margin-bottom:10px;">Enter the 6-digit verification code from your authenticator app.</div>
+            <form onsubmit="submit2fa(event)">
+              <div class="field">
+                <label>6-Digit Verification Code</label>
+                <input id="twofaCode" inputmode="numeric" maxlength="12" placeholder="123456" />
+              </div>
+              <label class="checkbox-row"><input id="twofaTrust" type="checkbox" checked /> Trust this device</label>
+              <div class="actions">
+                <button id="twofaBtn" class="btn primary" type="submit">Verify &amp; Sign In</button>
+                <button type="button" class="btn" onclick="cancel2fa()">Cancel</button>
+              </div>
+            </form>
+          </div>
+          <div id="loginError" class="alert-err hidden"></div>
         </div>
         <div class="card">
           <h3 style="margin-top:0;">Connected NAS Devices</h3>
@@ -456,7 +499,7 @@
 <div id="toast" class="toast hidden"></div>
 
 <script>
-let state = { accounts: [], tasks: [], status: null, logPage: 1, logTimer: null, currentTab: 'tasks' };
+let state = { accounts: [], tasks: [], status: null, logPage: 1, logTimer: null, currentTab: 'tasks', nasBrowserPath: '/', nasBrowserParent: '', nasBrowserItems: [], localBrowserPath: '', localBrowserParent: '', localBrowserItems: [] };
 
 const TASK_STATUS_LABELS = {
   1: ['Connecting', 'info'], 2: ['Syncing', 'info'], 3: ['Paused', 'warn'],
@@ -595,12 +638,31 @@ function renderTasks() {
     </div>`;
   }).join('');
 }
+function showLoginError(msg) {
+  const el = document.getElementById('loginError');
+  if (!msg) { el.classList.add('hidden'); el.textContent = ''; return; }
+  el.textContent = msg;
+  el.classList.remove('hidden');
+}
+function onAddressInput() {
+  const v = document.getElementById('loginAddress').value.trim().toLowerCase();
+  const tls = document.getElementById('loginTls');
+  if (v.startsWith('http://') || v.startsWith('ws://') || v.endsWith(':5666')) tls.checked = false;
+  else if (v.startsWith('https://') || v.startsWith('wss://') || v.endsWith(':5667')) tls.checked = true;
+}
+function cancel2fa() {
+  state.pendingChallengeId = null;
+  document.getElementById('twofaBox').classList.add('hidden');
+  document.getElementById('twofaCode').value = '';
+}
 async function submitLogin(e) {
   e.preventDefault();
+  showLoginError('');
+  cancel2fa();
   const btn = document.getElementById('loginBtn');
   btn.disabled = true;
   try {
-    await api('/api/login', {
+    const resp = await api('/api/login', {
       method: 'POST',
       body: JSON.stringify({
         address: document.getElementById('loginAddress').value.trim(),
@@ -611,10 +673,46 @@ async function submitLogin(e) {
         danger_accept_invalid_certs: document.getElementById('loginInsecure').checked
       })
     });
+    if (resp && resp.twofa_required) {
+      state.pendingChallengeId = resp.challenge_id;
+      const hostHint = resp.host_name ? ` (${resp.host_name})` : '';
+      document.getElementById('twofaHint').textContent = `Enter the 6-digit verification code for ${resp.address}${hostHint}.`;
+      document.getElementById('twofaBox').classList.remove('hidden');
+      document.getElementById('twofaCode').focus();
+      toast('2FA verification required');
+      return;
+    }
     document.getElementById('loginPass').value = '';
     toast('NAS account connected');
     await refreshAll();
   } catch (err) {
+    showLoginError(err.message);
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+async function submit2fa(e) {
+  e.preventDefault();
+  if (!state.pendingChallengeId) return;
+  showLoginError('');
+  const btn = document.getElementById('twofaBtn');
+  btn.disabled = true;
+  try {
+    await api('/api/login/verify-2fa', {
+      method: 'POST',
+      body: JSON.stringify({
+        challenge_id: state.pendingChallengeId,
+        code: document.getElementById('twofaCode').value.trim(),
+        trust_device: document.getElementById('twofaTrust').checked
+      })
+    });
+    document.getElementById('loginPass').value = '';
+    cancel2fa();
+    toast('NAS account connected (2FA verified)');
+    await refreshAll();
+  } catch (err) {
+    showLoginError(err.message);
     toast(err.message, true);
   } finally {
     btn.disabled = false;
@@ -721,20 +819,41 @@ async function browseNas(path) {
   box.classList.remove('hidden');
   box.innerHTML = '<div class="muted" style="padding:6px;">Loading NAS folders...</div>';
   try {
-    const data = await api(`/api/nas/ls?nas_acc_id=${encodeURIComponent(accId)}&path=${encodeURIComponent(path)}`);
-    const parent = path && path !== '/' ? path.split('/').slice(0,-1).join('/') || '/' : '';
-    let html = parent ? `<div class="browser-item" onclick="browseNas('${esc(parent)}')"><span>.. (Up)</span></div>` : '';
+    const data = await api(`/api/nas/ls?nas_acc_id=${encodeURIComponent(accId)}&path=${encodeURIComponent(path || '/')}`);
+    state.nasBrowserPath = data.path || '/';
+    state.nasBrowserParent = data.parent || '';
     const dirs = (data.items || []).filter(i => i.is_dir);
-    html += dirs.map(d => `
+    state.nasBrowserItems = dirs;
+    let html = `<div class="browser-toolbar">
+      <code style="flex:1;overflow:hidden;text-overflow:ellipsis;">${esc(state.nasBrowserPath)}</code>
+      ${state.nasBrowserParent ? `<button type="button" class="btn" onclick="browseNas(state.nasBrowserParent)">.. Up</button>` : ''}
+      <button type="button" class="btn" onclick="browseNas('/')">Roots</button>
+      <button type="button" class="btn" onclick="mkdirNas()">+ New Folder</button>
+      ${state.nasBrowserPath !== '/' ? `<button type="button" class="btn primary" onclick="selectNasPath(state.nasBrowserPath)">Use Current</button>` : ''}
+    </div>`;
+    html += dirs.map((d, idx) => `
       <div class="browser-item">
-        <span onclick="browseNas('${esc(d.path)}')" style="flex:1;">&#128193; ${esc(d.name)} <span class="muted">${esc(d.path)}</span></span>
-        <button type="button" class="btn" onclick="selectNasPath('${esc(d.path)}')">Select</button>
+        <span onclick="openNasIdx(${idx})" style="flex:1;">&#128193; ${esc(d.name)} <span class="muted">${esc(d.path)}</span></span>
+        <button type="button" class="btn" onclick="pickNasIdx(${idx})">Select</button>
       </div>
-    `).join('') || '<div class="muted" style="padding:6px;">Empty directory</div>';
+    `).join('') || '<div class="muted" style="padding:6px;">No subdirectories</div>';
     box.innerHTML = html;
   } catch (err) {
     box.innerHTML = `<div class="muted" style="padding:6px;color:var(--err);">${esc(err.message)}</div>`;
   }
+}
+function openNasIdx(i) { const d = state.nasBrowserItems[i]; if (d && d.path) browseNas(d.path); }
+function pickNasIdx(i) { const d = state.nasBrowserItems[i]; if (d && d.path) selectNasPath(d.path); }
+async function mkdirNas() {
+  const name = prompt('New folder name under ' + state.nasBrowserPath + ':');
+  if (!name || !name.trim()) return;
+  const accId = Number(document.getElementById('taskAccId').value);
+  const full = (state.nasBrowserPath === '/' ? '' : state.nasBrowserPath.replace(/\/+$/, '')) + '/' + name.trim();
+  try {
+    await api('/api/nas/mkdir', { method: 'POST', body: JSON.stringify({ nas_acc_id: accId, path: full }) });
+    toast('Created ' + full);
+    await browseNas(state.nasBrowserPath);
+  } catch (err) { toast(err.message, true); }
 }
 function selectNasPath(p) {
   document.getElementById('taskNasPath').value = p;
@@ -743,13 +862,22 @@ function selectNasPath(p) {
 async function browseLocal(path) {
   const box = document.getElementById('localBrowser');
   box.classList.remove('hidden');
+  box.innerHTML = '<div class="muted" style="padding:6px;">Loading PC folders...</div>';
   try {
-    const data = await api(`/api/local/ls?path=${encodeURIComponent(path)}`);
-    let html = path ? `<div class="browser-item" onclick="browseLocal('')"><span>Roots / Drives</span></div>` : '';
-    html += (data.items || []).map(d => `
+    const data = await api(`/api/local/ls?path=${encodeURIComponent(path || '')}`);
+    state.localBrowserPath = data.path || '';
+    state.localBrowserParent = data.parent || '';
+    state.localBrowserItems = data.items || [];
+    let html = `<div class="browser-toolbar">
+      <code style="flex:1;overflow:hidden;text-overflow:ellipsis;">${esc(state.localBrowserPath || 'This PC / Drives')}</code>
+      ${state.localBrowserPath ? `<button type="button" class="btn" onclick="browseLocal(state.localBrowserParent)">.. Up</button>` : ''}
+      ${state.localBrowserPath ? `<button type="button" class="btn" onclick="browseLocal('')">Drives</button>` : ''}
+      ${state.localBrowserPath ? `<button type="button" class="btn primary" onclick="selectLocalPath(state.localBrowserPath)">Use Current</button>` : ''}
+    </div>`;
+    html += state.localBrowserItems.map((d, idx) => `
       <div class="browser-item">
-        <span onclick="browseLocal('${esc(d.path)}')" style="flex:1;">&#128193; ${esc(d.name)}</span>
-        <button type="button" class="btn" onclick="selectLocalPath('${esc(d.path)}')">Select</button>
+        <span onclick="openLocalIdx(${idx})" style="flex:1;">&#128193; ${esc(d.name)}</span>
+        <button type="button" class="btn" onclick="pickLocalIdx(${idx})">Select</button>
       </div>
     `).join('') || '<div class="muted" style="padding:6px;">No subdirectories</div>';
     box.innerHTML = html;
@@ -757,6 +885,8 @@ async function browseLocal(path) {
     box.innerHTML = `<div class="muted" style="padding:6px;color:var(--err);">${esc(err.message)}</div>`;
   }
 }
+function openLocalIdx(i) { const d = state.localBrowserItems[i]; if (d && d.path) browseLocal(d.path); }
+function pickLocalIdx(i) { const d = state.localBrowserItems[i]; if (d && d.path) selectLocalPath(d.path); }
 function selectLocalPath(p) {
   document.getElementById('taskPcPath').value = p;
   document.getElementById('localBrowser').classList.add('hidden');

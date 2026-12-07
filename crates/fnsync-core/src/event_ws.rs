@@ -17,6 +17,7 @@ use fnsync_proto::pb::{
     ServerSettings, WatchResp, WsMessage,
 };
 use futures_util::{SinkExt, StreamExt};
+use prost::Message as ProstMessage;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -153,6 +154,11 @@ impl EventWsClient {
             .and_then(|v| v.to_str().ok())
             .map(|v| v.eq_ignore_ascii_case(WS_WIRE_FORMAT_PROTOBUF))
             .unwrap_or(false);
+        tracing::debug!(
+            server_version = ?server_version,
+            is_protobuf,
+            "connected /sync/event/register HTTP 101"
+        );
         if !is_protobuf {
             tracing::warn!(
                 "missing x-ws-wire-format header, server may be legacy json-v1 peer"
@@ -166,11 +172,8 @@ impl EventWsClient {
             .and_then(|b64| ServerSettings::decode_header(b64).ok())
             .unwrap_or_else(ServerSettings::default_fallback);
 
-        // Step 1: Send ClientPubKey encrypted under PRE_ECDH_PSK and await ServerPubKey.
-        let client_pub_msg = WsMessage::client_pub_key(client_pubkey.to_vec());
-        let encrypted_pub = pre_ecdh.encrypt_ws_message(&client_pub_msg)?;
-        ws_stream.send(Message::Binary(encrypted_pub)).await?;
-
+        // Step 1: Client pubkey was sent in `x-client` HTTP Upgrade header; await plaintext
+        // `WsMessage::ServerPubKey` whose `pubkey` field is encrypted under `PRE_ECDH_PSK`.
         let server_pubkey = loop {
             let frame = tokio::time::timeout(config.rpc_timeout, ws_stream.next())
                 .await
@@ -178,15 +181,27 @@ impl EventWsClient {
                 .ok_or_else(|| {
                     CoreError::InvalidState("WS closed before MsgServerPubKey".into())
                 })??;
-            if let Message::Binary(bin) = frame {
-                let msg = pre_ecdh.decrypt_ws_message(&bin)?;
-                if let Some(ws_message::Action::ServerPubKey(sp)) = msg.action {
-                    break sp.pubkey;
+            match frame {
+                Message::Binary(bin) => {
+                    let msg = ProstMessage::decode(bin.as_slice())
+                        .map_err(fnsync_proto::ProtoError::from)?;
+                    let msg: WsMessage = msg;
+                    if let Some(ws_message::Action::ServerPubKey(sp)) = msg.action {
+                        break pre_ecdh.decrypt(&sp.pubkey)?;
+                    }
+                    tracing::debug!(
+                        action = ?msg.action,
+                        "ignoring non-ServerPubKey frame prior to ECDH"
+                    );
                 }
-            } else if let Message::Close(_) = frame {
-                return Err(CoreError::InvalidState(
-                    "server closed WS during ECDH".into(),
-                ));
+                Message::Close(reason) => {
+                    return Err(CoreError::InvalidState(format!(
+                        "server closed WS during ECDH: {reason:?}"
+                    )));
+                }
+                other => {
+                    tracing::debug!(?other, "ignoring non-binary WS frame during ECDH");
+                }
             }
         };
 

@@ -320,6 +320,8 @@ async fn bridge_fetch_data_and_rename_round_trip_with_mock_sync_server() {
     let payload_for_srv = payload_bytes.clone();
     let renamed_paths: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let renamed_clone = Arc::clone(&renamed_paths);
+    let shared_post: Arc<Mutex<Option<Arc<AeadCtx>>>> = Arc::new(Mutex::new(None));
+    let shared_post_clone = Arc::clone(&shared_post);
 
     let srv_handle = tokio::spawn(async move {
         loop {
@@ -328,6 +330,7 @@ async fn bridge_fetch_data_and_rename_round_trip_with_mock_sync_server() {
             };
             let payload = payload_for_srv.clone();
             let renamed = Arc::clone(&renamed_clone);
+            let post_slot = Arc::clone(&shared_post_clone);
             tokio::spawn(async move {
                 let mut peek_buf = [0u8; 4096];
                 let Ok(n) = stream.peek(&mut peek_buf).await else {
@@ -335,10 +338,15 @@ async fn bridge_fetch_data_and_rename_round_trip_with_mock_sync_server() {
                 };
                 let head = String::from_utf8_lossy(&peek_buf[..n]);
                 if head.contains("Upgrade: websocket") || head.contains("upgrade: websocket") {
+                    let mut client_pub_opt: Option<Vec<u8>> = None;
                     let mut ws = tokio_tungstenite::accept_hdr_async(
                         stream,
-                        |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                        |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
                          mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                            let pre = AeadCtx::pre_ecdh();
+                            if let Some(x_client) = req.headers().get("x-client").and_then(|v| v.to_str().ok()) {
+                                client_pub_opt = pre.decrypt_b64(x_client).ok();
+                            }
                             resp.headers_mut()
                                 .insert("x-ws-wire-format", "protobuf".parse().unwrap());
                             resp.headers_mut()
@@ -349,22 +357,18 @@ async fn bridge_fetch_data_and_rename_round_trip_with_mock_sync_server() {
                     .await
                     .unwrap();
                     let pre = AeadCtx::pre_ecdh();
-                    let frame = ws.next().await.unwrap().unwrap();
-                    let msg = pre.decrypt_ws_message(&frame.into_data()).unwrap();
-                    let c_pub = match msg.action.unwrap() {
-                        ws_message::Action::ClientPubKey(cp) => cp.pubkey,
-                        _ => return,
-                    };
+                    let c_pub = client_pub_opt.expect("x-client header");
                     let (srv_sec, srv_pub) = AeadCtx::generate_static_keypair();
-                    let sp = pre
-                        .encrypt_ws_message(&WsMessage::from_action(
-                            ws_message::Action::ServerPubKey(MsgServerPubKey {
-                                pubkey: srv_pub.to_vec(),
-                            }),
-                        ))
-                        .unwrap();
+                    let enc_srv_pub = pre.encrypt(&srv_pub).unwrap();
+                    let sp = WsMessage::from_action(ws_message::Action::ServerPubKey(
+                        MsgServerPubKey {
+                            pubkey: enc_srv_pub,
+                        },
+                    ))
+                    .encode_to_vec();
                     let _ = ws.send(WsRawMessage::Binary(sp)).await;
-                    let post = AeadCtx::from_ecdh_static(&srv_sec, &c_pub).unwrap();
+                    let post = Arc::new(AeadCtx::from_ecdh_static(&srv_sec, &c_pub).unwrap());
+                    *post_slot.lock().unwrap() = Some(Arc::clone(&post));
                     let _ = ws.next().await; // HandshakeReq
                     for act in [
                         ws_message::Action::HandshakeResp(MsgHandshakeResp {
@@ -450,16 +454,26 @@ async fn bridge_fetch_data_and_rename_round_trip_with_mock_sync_server() {
                                     })),
                                 }],
                             };
-                            let body = empty_tree.encode_to_vec();
+                            let node = TravelNode {
+                                node: Some(travel_node::Node::D(empty_tree)),
+                            };
+                            let post = post_slot
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .expect("post aead initialized")
+                                .clone();
+                            let body = post.encrypt(&node.encode_to_vec()).unwrap();
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 body.len()
                             );
                             let _ = stream.write_all(resp.as_bytes()).await;
                             let _ = stream.write_all(&body).await;
-                        } else if path == SyncRoute::Upload.path() {
+                        } else if path == SyncRoute::GenDiff.path() || path == SyncRoute::Upload.path() {
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nx-version: 7\r\nx-origin-len: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                "HTTP/1.1 409 Conflict\r\nx-result: nodiff\r\nx-version: 7\r\nx-origin-len: {}\r\nx-content-len: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len(),
                                 payload.len(),
                                 payload.len()
                             );
@@ -639,6 +653,10 @@ async fn axum_api_endpoints_and_sse_round_trip() {
                             "reqid": reqid,
                         }),
                         "encrypted" => {
+                            assert!(
+                                v.get("reqid").is_none(),
+                                "outer encrypted envelope must not carry reqid"
+                            );
                             let enc_key = B64_STANDARD
                                 .decode(v["rsa"].as_str().unwrap())
                                 .unwrap();
@@ -657,7 +675,8 @@ async fn axum_api_endpoints_and_sse_round_trip() {
                                 &crypto.aes_cbc_decrypt(v["aes"].as_str().unwrap()).unwrap(),
                             )
                             .unwrap();
-                            let enc_sec = crypto.aes_cbc_encrypt(sb.as_bytes()).unwrap();
+                            let raw_secret = B64_STANDARD.decode(&sb).unwrap();
+                            let enc_sec = crypto.aes_cbc_encrypt(&raw_secret).unwrap();
                             serde_json::json!({
                                 "errno": 0,
                                 "secret": enc_sec,

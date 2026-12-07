@@ -38,6 +38,10 @@ pub const DEFAULT_DEVICE_NAME: &str = "PcSync";
 pub const DEFAULT_DEVICE_TYPE: &str = "PC";
 /// NAS `errno` indicating password login failed (`0x20000`).
 pub const ERRNO_LOGIN_FAILED: i64 = 0x2_0000;
+/// NAS `errno` indicating 2FA verification code failed (`135168`).
+pub const ERRNO_2FA_CODE_ERROR: i64 = 135_168;
+/// NAS `errno` indicating current IP is temporarily banned (`131089`).
+pub const ERRNO_IP_BANNED: i64 = 131_089;
 /// Default HTTPS/WSS port for direct NAS connections.
 pub const DEFAULT_NAS_HTTPS_PORT: u16 = 5667;
 /// Default HTTP/WS port for non-TLS NAS connections.
@@ -151,6 +155,13 @@ impl AuthCrypto {
     pub fn aes_cbc_decrypt(&self, b64_ciphertext: &str) -> Result<String, ProtoError> {
         let plain = self.aes_cbc_decrypt_bytes(b64_ciphertext)?;
         Ok(String::from_utf8(plain)?)
+    }
+
+    /// Decrypts the `"secret"` field returned by `user.login` / `user.2fa.loginVerify` as raw
+    /// bytes and returns its Standard Base64 encoding (matching fnOS `CryptoJS.AES.decrypt(...).toString(Base64)`).
+    pub fn aes_cbc_decrypt_secret(&self, b64_ciphertext: &str) -> Result<String, ProtoError> {
+        let plain = self.aes_cbc_decrypt_bytes(b64_ciphertext)?;
+        Ok(B64_STANDARD.encode(plain))
     }
 
     /// Wraps `KEY_STR` bytes with the server's RSA public key (PEM) using PKCS#1 v1.5 and Base64-encodes.
@@ -321,6 +332,9 @@ pub struct UserLoginReq {
     pub password: String,
     /// Keep session persistent (`true`).
     pub stay: bool,
+    /// Optional device identifier (`did`) used by trusted-device 2FA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub did: Option<String>,
 }
 
 impl UserLoginReq {
@@ -340,18 +354,25 @@ impl UserLoginReq {
             user: user.into(),
             password: password.into(),
             stay: true,
+            did: None,
         }
+    }
+
+    /// Attaches a client device identifier (`did`) for 2FA trusted-device support.
+    pub fn with_did(mut self, did: impl Into<String>) -> Self {
+        self.did = Some(did.into());
+        self
     }
 }
 
-/// `user.login` response (`03` §2.3 Step 2a).
+/// `user.login` / `user.2fa.loginVerify` response (`03` §2.3 Step 2a).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserLoginResp {
     /// Error code (`0` = success, `0x20000` = `login_failed`).
     #[serde(default)]
     pub errno: i64,
-    /// AES-256-CBC encrypted Base64 HMAC signing secret (decrypt via [`AuthCrypto::aes_cbc_decrypt`]).
+    /// AES-256-CBC encrypted HMAC signing secret (decrypt via [`AuthCrypto::aes_cbc_decrypt_secret`]).
     #[serde(default)]
     pub secret: String,
     /// Active short-lived session token.
@@ -366,6 +387,78 @@ pub struct UserLoginResp {
     /// Echoed request ID.
     #[serde(default)]
     pub reqid: String,
+    /// Whether TOTP 2FA secret is bound on this account.
+    #[serde(default)]
+    pub is_bind_twofa_secret: bool,
+    /// Whether 2FA is enforced by NAS policy.
+    #[serde(default)]
+    pub is_twofa_enforced: bool,
+    /// Whether current `did` is already trusted.
+    #[serde(default)]
+    pub is_trusted_device: bool,
+    /// Temporary 2FA challenge access token returned when 2FA is required.
+    #[serde(default)]
+    pub access_token: String,
+    /// Optional NAS machine ID.
+    #[serde(default)]
+    pub machine_id: String,
+    /// Optional NAS host name.
+    #[serde(default)]
+    pub host_name: String,
+    /// Optional recovery email hint.
+    #[serde(default)]
+    pub secure_email: String,
+}
+
+/// Inner `user.2fa.loginVerify` payload before [`AuthCrypto::encrypt_params`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserLogin2faVerifyReq {
+    /// Method `"user.2fa.loginVerify"`.
+    pub req: String,
+    /// Request correlation ID.
+    pub reqid: String,
+    /// `si` returned by `util.crypto.getRSAPub`.
+    pub si: String,
+    /// 6-digit TOTP or verification code.
+    pub code: String,
+    /// Whether to mark this device as trusted.
+    pub is_trusted_device: bool,
+    /// `accessToken` returned by `user.login`.
+    pub access_token: String,
+    /// Keep session (`1` = true, `0` = false).
+    pub stay: i32,
+    /// Device name (`"PcSync"`).
+    pub device_name: String,
+    /// Device type (`"PC"`).
+    pub device_type: String,
+    /// Client device identifier.
+    pub did: String,
+}
+
+impl UserLogin2faVerifyReq {
+    /// Creates a `user.2fa.loginVerify` request.
+    pub fn new(
+        reqid: impl Into<String>,
+        si: impl Into<String>,
+        access_token: impl Into<String>,
+        code: impl Into<String>,
+        is_trusted_device: bool,
+        did: impl Into<String>,
+    ) -> Self {
+        Self {
+            req: "user.2fa.loginVerify".to_string(),
+            reqid: reqid.into(),
+            si: si.into(),
+            code: code.into(),
+            is_trusted_device,
+            access_token: access_token.into(),
+            stay: 1,
+            device_name: DEFAULT_DEVICE_NAME.to_string(),
+            device_type: DEFAULT_DEVICE_TYPE.to_string(),
+            did: did.into(),
+        }
+    }
 }
 
 /// `user.tokenLogin` request (`03` §2.3 Step 2b, signed via [`hmac_sign_json`]).

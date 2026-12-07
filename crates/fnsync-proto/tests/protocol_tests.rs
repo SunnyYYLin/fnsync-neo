@@ -265,6 +265,22 @@ fn protobuf_travel_tree_and_server_settings() {
     let decoded = TravelDirAttr::decode(bytes.as_slice()).unwrap();
     assert_eq!(decoded, tree);
 
+    // Live server TravelNode::D(TravelDirAttr) wire payload check (`tag 1=path, 3=ct, 4=mt`)
+    let live_wire = b"\x12\x22\x0a\x14/vol2/1000/sync/Test\x18\xbf\xee\xdb\xd8\x06\x20\xbf\xee\xdb\xd8\x06";
+    let live_node = TravelNode::decode(live_wire.as_slice()).unwrap();
+    assert_eq!(
+        live_node,
+        TravelNode {
+            node: Some(travel_node::Node::D(TravelDirAttr {
+                path: "/vol2/1000/sync/Test".into(),
+                dirs: Vec::new(),
+                ct: Some(1_796_667_199),
+                mt: Some(1_796_667_199),
+                deleted: false,
+            })),
+        }
+    );
+
     let settings = ServerSettings {
         schema_version: 2,
         modify_missing_as_create_default: Some(true),
@@ -395,10 +411,15 @@ fn event_ws_pre_ecdh_gensign_headers_and_ecdh_aead() {
         ]
     );
 
-    // Verify gensign deterministic HMAC-SHA256 output
+    // Verify gensign deterministic HMAC-SHA256 output (`sha256_hex(session_id)`)
     let sign_plain = gensign_with("sess-42", EVENT_REGISTER_PATH, 123_456, 1_700_000_000_123);
+    let sid_sha: String = <Sha256 as sha2::Digest>::digest(b"sess-42")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let hmac_input = format!("Fb93ZNftshbftT9143nbFtf8Md_/sync/event/register_123456_1700000000123_{sid_sha}");
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(GENSIGN_HMAC_KEY).unwrap();
-    mac.update(b"Fb93ZNftshbftT9143nbFtf8Md_/sync/event/register_123456_1700000000123_sess-42");
+    mac.update(hmac_input.as_bytes());
     let expected_hex: String = mac
         .finalize()
         .into_bytes()

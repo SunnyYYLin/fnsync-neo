@@ -12,7 +12,7 @@ use fnsync_proto::http_sync::{
     CommonSyncHeadersParams, SyncRoute, TravelType, ACL_MIN_SERVER_VERSION,
 };
 use fnsync_proto::models::{SyncMode, TrafficStat};
-use fnsync_proto::pb::{FilterRule, ServerSettings, TravelDirAttr};
+use fnsync_proto::pb::{travel_node, FilterRule, ServerSettings, TravelDirAttr, TravelNode};
 use futures_util::StreamExt;
 use prost::Message;
 use rand::RngCore;
@@ -293,9 +293,11 @@ pub struct GenSignResponse {
 pub struct GenDiffResponse {
     /// Response metadata headers.
     pub meta: SyncResponseMeta,
-    /// `true` if `x-result == "nodiff"`.
+    /// `true` if `x-result == "nodiff"` with empty body (remote matches local).
     pub no_diff: bool,
-    /// `fast_rsync` delta payload bytes (empty when `no_diff == true`).
+    /// `true` if server returned `409` / `x-result: nodiff` with raw full file bytes instead of a delta.
+    pub is_raw_full: bool,
+    /// `fast_rsync` delta payload bytes (or raw full file when `is_raw_full == true`; empty when `no_diff == true`).
     pub delta_bytes: Vec<u8>,
 }
 
@@ -354,6 +356,7 @@ impl SyncClient {
     ) -> CoreResult<Self> {
         let normalized_addr = normalize_direct_address(&config.address, config.tls)?;
         let http = reqwest::Client::builder()
+            .no_proxy()
             .timeout(config.request_timeout)
             .danger_accept_invalid_certs(config.danger_accept_invalid_certs)
             .build()?;
@@ -488,23 +491,31 @@ impl SyncClient {
             .await?;
         let status = resp.status();
         let meta = SyncResponseMeta::from_headers(resp.headers());
-        if !status.is_success() {
+        let is_nodiff_409 = status.as_u16() == 409
+            && meta
+                .result
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("nodiff"));
+        if !status.is_success() && !is_nodiff_409 {
             let body = resp.text().await.unwrap_or_default();
             return Err(map_http_error(status.as_u16(), body));
         }
 
-        let no_diff = meta
-            .result
-            .as_deref()
-            .map(|r| r.eq_ignore_ascii_case("nodiff"))
-            .unwrap_or(false);
         let delta_bytes = resp.bytes().await?.to_vec();
         self.bandwidth.download.acquire(delta_bytes.len()).await;
         self.bandwidth.meter.add_rx(delta_bytes.len() as u64);
 
+        let is_nodiff_hdr = meta
+            .result
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("nodiff"));
+        let is_raw_full = is_nodiff_409 || (is_nodiff_hdr && !delta_bytes.is_empty());
+        let no_diff = is_nodiff_hdr && !is_raw_full && delta_bytes.is_empty();
+
         Ok(GenDiffResponse {
             meta,
             no_diff,
+            is_raw_full,
             delta_bytes,
         })
     }
@@ -566,22 +577,61 @@ impl SyncClient {
         Ok(meta)
     }
 
-    /// Route 3: `GET /sync/upload` — opens a streaming download (full or byte-range) from NAS.
+    /// Route 0 (`POST /sync/gendiff`, empty body): opens a streaming download from NAS.
+    ///
+    /// Live `fn-sync-server` (`0.20.12`) returns `HTTP 409` with `x-result: nodiff`,
+    /// `x-origin-len`, `x-content-len`, and the raw file bytes in the response body;
+    /// `GET /sync/upload` is the upload precheck (`upload_precheck`).
     pub async fn download_stream(
+        &self,
+        remote_path: &str,
+        _file_size: u64,
+        base_version: Option<i64>,
+        range_start: Option<u64>,
+    ) -> CoreResult<DownloadStreamResponse> {
+        let start = range_start.unwrap_or(0);
+        let mut extra = vec![("range", format!("bytes={start}-"))];
+        if let Some(bv) = base_version {
+            extra.push((headers::X_BASE_VERSION, bv.to_string()));
+        }
+        let headers = self
+            .build_headers(SyncRoute::GenDiff, remote_path, extra)
+            .await?;
+        let resp = self
+            .http
+            .post(self.route_url(SyncRoute::GenDiff))
+            .headers(headers)
+            .body(Bytes::new())
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let meta = SyncResponseMeta::from_headers(resp.headers());
+        let is_nodiff_409 = status == 409
+            && meta
+                .result
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("nodiff"));
+        if !resp.status().is_success() && !is_nodiff_409 {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_http_error(status, body));
+        }
+        Ok(DownloadStreamResponse {
+            meta,
+            status,
+            response: resp,
+        })
+    }
+
+    /// Route 3 (`GET /sync/upload`): queries upload pre-check metadata (`x-need-rsync`, `x-path-generation`).
+    pub async fn upload_precheck(
         &self,
         remote_path: &str,
         file_size: u64,
         base_version: Option<i64>,
-        range_start: Option<u64>,
-    ) -> CoreResult<DownloadStreamResponse> {
+    ) -> CoreResult<SyncResponseMeta> {
         let mut extra = vec![(headers::X_FILESIZE, file_size.to_string())];
         if let Some(bv) = base_version {
             extra.push((headers::X_BASE_VERSION, bv.to_string()));
-        }
-        if let Some(start) = range_start {
-            if start > 0 {
-                extra.push(("range", format!("bytes={start}-")));
-            }
         }
         let headers = self
             .build_headers(SyncRoute::Upload, remote_path, extra)
@@ -598,11 +648,7 @@ impl SyncClient {
             let body = resp.text().await.unwrap_or_default();
             return Err(map_http_error(status, body));
         }
-        Ok(DownloadStreamResponse {
-            meta,
-            status,
-            response: resp,
-        })
+        Ok(meta)
     }
 
     /// Convenience helper draining `GET /sync/upload` through the download rate limiter.
@@ -718,7 +764,7 @@ impl SyncClient {
         filter_rule: &FilterRule,
         use_json_filter: bool,
     ) -> CoreResult<(SyncResponseMeta, TravelDirAttr)> {
-        let (_, _, _, server_version) = self.session.snapshot().await;
+        let (aead, _, _, server_version) = self.session.snapshot().await;
         if normalize_slashes(remote_path).contains("@team") {
             ensure_acl_server_version(server_version.as_deref())?;
         }
@@ -753,8 +799,22 @@ impl SyncClient {
         }
         let raw = resp.bytes().await?;
         self.bandwidth.meter.add_rx(raw.len() as u64);
-        let tree = TravelDirAttr::decode(raw.as_ref())
+        let decrypted = aead.decrypt(&raw)?;
+        let node = TravelNode::decode(decrypted.as_slice())
             .map_err(|e| CoreError::Proto(fnsync_proto::ProtoError::ProtoDecode(e)))?;
+        let tree = match node.node {
+            Some(travel_node::Node::D(dir)) => dir,
+            Some(travel_node::Node::F(file)) => TravelDirAttr {
+                path: remote_path.to_string(),
+                dirs: vec![TravelNode {
+                    node: Some(travel_node::Node::F(file)),
+                }],
+                ct: None,
+                mt: None,
+                deleted: false,
+            },
+            None => TravelDirAttr::default(),
+        };
         Ok((meta, tree))
     }
 }

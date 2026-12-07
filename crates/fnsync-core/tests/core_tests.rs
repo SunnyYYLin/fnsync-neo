@@ -750,32 +750,44 @@ async fn mock_http_all_8_routes_and_fast_rsync_roundtrip() {
                         }
                         "/sync/gendiff" => {
                             assert_eq!(hdrs.get("x-magic").unwrap(), &SyncRoute::GenDiff.magic().to_string());
-                            let sig = Signature::deserialize(body).unwrap();
-                            let indexed = sig.index();
                             let server_data = files_srv.lock().unwrap().get(&rel_path).cloned().unwrap_or_default();
-                            let mut delta = Vec::new();
-                            rsync_diff(&indexed, &server_data, &mut delta).unwrap();
-                            extra_hdrs.push(("x-version".into(), "9".into()));
-                            extra_hdrs.push(("x-fmtime".into(), "1700000123".into()));
-                            delta
+                            if body.is_empty() {
+                                status_code = "409 Conflict";
+                                extra_hdrs.push(("x-result".into(), "nodiff".into()));
+                                extra_hdrs.push(("x-origin-len".into(), server_data.len().to_string()));
+                                extra_hdrs.push(("x-content-len".into(), server_data.len().to_string()));
+                                extra_hdrs.push(("x-version".into(), "9".into()));
+                                extra_hdrs.push(("x-fmtime".into(), "1700000123".into()));
+                                if let Some(rng) = hdrs.get("range") {
+                                    if let Some(start) = rng.strip_prefix("bytes=").and_then(|s| s.strip_suffix('-')).and_then(|s| s.parse::<usize>().ok()) {
+                                        if start > 0 && start <= server_data.len() {
+                                            status_code = "206 Partial Content";
+                                            extra_hdrs.push(("x-content-offset".into(), start.to_string()));
+                                            server_data[start..].to_vec()
+                                        } else {
+                                            server_data
+                                        }
+                                    } else {
+                                        server_data
+                                    }
+                                } else {
+                                    server_data
+                                }
+                            } else {
+                                let sig = Signature::deserialize(body).unwrap();
+                                let indexed = sig.index();
+                                let mut delta = Vec::new();
+                                rsync_diff(&indexed, &server_data, &mut delta).unwrap();
+                                extra_hdrs.push(("x-version".into(), "9".into()));
+                                extra_hdrs.push(("x-fmtime".into(), "1700000123".into()));
+                                delta
+                            }
                         }
                         "/sync/upload" => {
                             assert_eq!(hdrs.get("x-magic").unwrap(), &SyncRoute::Upload.magic().to_string());
-                            let data = files_srv.lock().unwrap().get(&rel_path).cloned().unwrap_or_default();
-                            extra_hdrs.push(("x-origin-len".into(), data.len().to_string()));
-                            extra_hdrs.push(("x-version".into(), "9".into()));
-                            extra_hdrs.push(("x-result".into(), "succ down".into()));
-                            if let Some(rng) = hdrs.get("range") {
-                                if let Some(start) = rng.strip_prefix("bytes=").and_then(|s| s.strip_suffix('-')).and_then(|s| s.parse::<usize>().ok()) {
-                                    status_code = "206 Partial Content";
-                                    extra_hdrs.push(("x-content-offset".into(), start.to_string()));
-                                    data[start..].to_vec()
-                                } else {
-                                    data
-                                }
-                            } else {
-                                data
-                            }
+                            extra_hdrs.push(("x-need-rsync".into(), "true".into()));
+                            extra_hdrs.push(("x-path-generation".into(), "0".into()));
+                            Vec::new()
                         }
                         "/sync/delete" => {
                             assert_eq!(hdrs.get("x-magic").unwrap(), &SyncRoute::Delete.magic().to_string());
@@ -814,7 +826,10 @@ async fn mock_http_all_8_routes_and_fast_rsync_roundtrip() {
                                 path: "/vol1/1000/Sync".into(),
                                 deleted: false,
                             };
-                            tree.encode_to_vec()
+                            let node = TravelNode {
+                                node: Some(travel_node::Node::D(tree)),
+                            };
+                            aead_srv.encrypt(&node.encode_to_vec()).unwrap()
                         }
                         _ => {
                             status_code = "404 Not Found";
@@ -937,7 +952,11 @@ async fn mock_http_all_8_routes_and_fast_rsync_roundtrip() {
     assert_eq!(hyd.bytes_written, modified.len() as u64);
     assert_eq!(mem_sink.buffer, modified);
 
-    // 5. GenDir, Rename, Delete, Travel
+    // 5. Upload precheck, GenDir, Rename, Delete, Travel
+    client
+        .upload_precheck("docs/big.bin", modified.len() as u64, None)
+        .await
+        .unwrap();
     client.gen_dir("docs/new_dir").await.unwrap();
     client.rename("docs/stale.txt", "docs/moved.txt", Some(8)).await.unwrap();
     assert!(server_files.lock().unwrap().contains_key("docs/moved.txt"));
@@ -1043,6 +1062,10 @@ async fn mock_nas_client_auth_and_event_ws_handshake() {
                             "reqid": reqid,
                         }),
                         "encrypted" => {
+                            assert!(
+                                val.get("reqid").is_none(),
+                                "outer encrypted envelope must not carry reqid"
+                            );
                             let rsa_b64 = val["rsa"].as_str().unwrap();
                             let iv_b64 = val["iv"].as_str().unwrap();
                             let aes_b64 = val["aes"].as_str().unwrap();
@@ -1057,17 +1080,35 @@ async fn mock_nas_client_auth_and_event_ws_handshake() {
                             .unwrap();
                             let inner_json = crypto.aes_cbc_decrypt(aes_b64).unwrap();
                             let inner: serde_json::Value = serde_json::from_str(&inner_json).unwrap();
-                            assert_eq!(inner["user"], "alice");
-                            assert_eq!(inner["password"], "pw123");
-                            let enc_secret = crypto.aes_cbc_encrypt(sec_b64.as_bytes()).unwrap();
-                            serde_json::json!({
-                                "errno": 0,
-                                "secret": enc_secret,
-                                "token": "tok-initial",
-                                "longToken": "lt-initial",
-                                "uid": 1000,
-                                "reqid": inner["reqid"],
-                            })
+                            let raw_secret = B64_STANDARD.decode(sec_b64.as_str()).unwrap();
+                            match inner["req"].as_str().unwrap() {
+                                "user.login" => {
+                                    assert_eq!(inner["user"], "alice");
+                                    assert_eq!(inner["password"], "pw123");
+                                    serde_json::json!({
+                                        "errno": 0,
+                                        "isBindTwofaSecret": true,
+                                        "isTrustedDevice": false,
+                                        "accessToken": "2fa-access-tok",
+                                        "hostName": "MyFnNas",
+                                        "reqid": inner["reqid"],
+                                    })
+                                }
+                                "user.2fa.loginVerify" => {
+                                    assert_eq!(inner["accessToken"], "2fa-access-tok");
+                                    assert_eq!(inner["code"], "654321");
+                                    let enc_secret = crypto.aes_cbc_encrypt(&raw_secret).unwrap();
+                                    serde_json::json!({
+                                        "errno": 0,
+                                        "secret": enc_secret,
+                                        "token": "tok-initial",
+                                        "longToken": "lt-initial",
+                                        "uid": 1000,
+                                        "reqid": inner["reqid"],
+                                    })
+                                }
+                                other => panic!("unexpected encrypted inner req: {other}"),
+                            }
                         }
                         "user.tokenLogin" => {
                             let signed = hmac_sign_json(
@@ -1085,9 +1126,11 @@ async fn mock_nas_client_auth_and_event_ws_handshake() {
                         }
                         "appcgi.sysinfo.getHostName" => serde_json::json!({
                             "errno": 0,
-                            "hostName": "MyFnNas",
-                            "uid": 1000,
-                            "trimVersion": "1.2.5",
+                            "data": {
+                                "hostName": "MyFnNas",
+                                "uid": 1000,
+                                "trimVersion": "1.2.5"
+                            },
                             "reqid": reqid,
                         }),
                         "appcgi.sysinfo.getMachineId" => serde_json::json!({
@@ -1116,11 +1159,23 @@ async fn mock_nas_client_auth_and_event_ws_handshake() {
         Err(CoreError::UnsupportedFnConnect)
     ));
     assert_eq!(normalize_direct_address("https://192.168.1.5/", true).unwrap(), "192.168.1.5:5667");
+    assert_eq!(
+        fnsync_core::resolve_direct_target("http://10.1.2.3", true).unwrap(),
+        ("10.1.2.3:5666".into(), false, true)
+    );
+    assert_eq!(
+        fnsync_core::resolve_direct_target("10.1.2.3:5666", true).unwrap(),
+        ("10.1.2.3:5666".into(), false, false)
+    );
 
     let client = NasClient::new(NasClientConfig::direct_ip(addr.to_string(), false)).unwrap();
     client.probe_sync_server().await.unwrap();
     assert_eq!(client.query_os_edition().await.unwrap(), "fnOS");
-    let login = client.login_password("alice", "pw123").await.unwrap();
+    let challenge = match client.login_password("alice", "pw123").await.unwrap() {
+        fnsync_core::LoginOutcome::TwoFactorRequired(c) => c,
+        fnsync_core::LoginOutcome::Success(_) => panic!("expected 2FA challenge"),
+    };
+    let login = client.verify_login_2fa(&challenge, "654321", true).await.unwrap();
     assert_eq!(login.decrypted_secret, login_secret_b64);
     assert_eq!(login.resp.token, "tok-initial");
     let info = client.fetch_nas_info(Some(&login.decrypted_secret)).await.unwrap();
@@ -1165,20 +1220,15 @@ async fn mock_nas_client_auth_and_event_ws_handshake() {
         .unwrap();
 
         let pre = AeadCtx::pre_ecdh();
-        let frame = ws.next().await.unwrap().unwrap();
-        let msg = pre.decrypt_ws_message(&frame.into_data()).unwrap();
-        let c_pub = match msg.action.unwrap() {
-            ws_message::Action::ClientPubKey(cp) => cp.pubkey,
-            other => panic!("unexpected action: {other:?}"),
-        };
+        let c_pub = client_pub_opt.expect("x-client header");
         let (srv_sec, srv_pub) = AeadCtx::generate_static_keypair();
-        let srv_pub_frame = pre
-            .encrypt_ws_message(&WsMessage::from_action(ws_message::Action::ServerPubKey(
-                MsgServerPubKey {
-                    pubkey: srv_pub.to_vec(),
-                },
-            )))
-            .unwrap();
+        let enc_srv_pub = pre.encrypt(&srv_pub).unwrap();
+        let srv_pub_frame = WsMessage::from_action(ws_message::Action::ServerPubKey(
+            MsgServerPubKey {
+                pubkey: enc_srv_pub,
+            },
+        ))
+        .encode_to_vec();
         ws.send(WsRawMessage::Binary(srv_pub_frame)).await.unwrap();
 
         let post = AeadCtx::from_ecdh_static(&srv_sec, &c_pub).unwrap();
@@ -1472,26 +1522,34 @@ async fn event_ws_del_watch_then_immediate_shutdown_never_hangs() {
                 break;
             };
             tokio::spawn(async move {
-                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                let mut client_pub_opt: Option<Vec<u8>> = None;
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        let pre = AeadCtx::pre_ecdh();
+                        if let Some(x_client) = req.headers().get("x-client").and_then(|v| v.to_str().ok()) {
+                            client_pub_opt = pre.decrypt_b64(x_client).ok();
+                        }
+                        Ok(resp)
+                    },
+                )
+                .await
+                else {
                     return;
                 };
                 let pre = AeadCtx::pre_ecdh();
-                let Some(Ok(WsRawMessage::Binary(bin))) = ws.next().await else {
+                let Some(c_pub) = client_pub_opt else {
                     return;
                 };
-                let msg = pre.decrypt_ws_message(&bin).unwrap();
-                let c_pub = match msg.action.unwrap() {
-                    ws_message::Action::ClientPubKey(cp) => cp.pubkey,
-                    _ => return,
-                };
                 let (srv_sec, srv_pub) = AeadCtx::generate_static_keypair();
-                let srv_pub_frame = pre
-                    .encrypt_ws_message(&WsMessage::from_action(ws_message::Action::ServerPubKey(
-                        MsgServerPubKey {
-                            pubkey: srv_pub.to_vec(),
-                        },
-                    )))
-                    .unwrap();
+                let enc_srv_pub = pre.encrypt(&srv_pub).unwrap();
+                let srv_pub_frame = WsMessage::from_action(ws_message::Action::ServerPubKey(
+                    MsgServerPubKey {
+                        pubkey: enc_srv_pub,
+                    },
+                ))
+                .encode_to_vec();
                 let _ = ws.send(WsRawMessage::Binary(srv_pub_frame)).await;
 
                 let post = AeadCtx::from_ecdh_static(&srv_sec, &c_pub).unwrap();

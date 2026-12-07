@@ -306,6 +306,10 @@ impl CfMenuDelegate for WeakBridgeDelegate {
 
 #[async_trait]
 impl CloudFilesHook for CloudFilesBridge {
+    fn is_isolated(&self) -> bool {
+        self.isolated
+    }
+
     async fn register_sync_root(&self, task: &Task) -> CoreResult<()> {
         if self.isolated {
             tracing::debug!(task_id = task.id, "isolated mode: skipping register_sync_root");
@@ -409,6 +413,12 @@ impl CloudFilesHook for CloudFilesBridge {
     }
 
     async fn create_placeholder(&self, req: PlaceholderCreateRequest) -> CoreResult<Option<u64>> {
+        if self.isolated {
+            if req.node_type == NodeType::Dir && !req.local_path.exists() {
+                tokio::fs::create_dir_all(&req.local_path).await?;
+            }
+            return Ok(None);
+        }
         let store = self.store.clone();
         let cldapi = Arc::clone(&self.cldapi);
 
@@ -473,6 +483,9 @@ impl CloudFilesHook for CloudFilesBridge {
     }
 
     async fn update_placeholder(&self, req: PlaceholderUpdateRequest) -> CoreResult<()> {
+        if self.isolated {
+            return Ok(());
+        }
         let store = self.store.clone();
         let cldapi = Arc::clone(&self.cldapi);
 
@@ -551,6 +564,9 @@ impl CloudFilesHook for CloudFilesBridge {
     }
 
     async fn mark_in_sync(&self, path: &Path) -> CoreResult<()> {
+        if self.isolated {
+            return Ok(());
+        }
         let store = self.store.clone();
         let cldapi = Arc::clone(&self.cldapi);
         let path = path.to_path_buf();
@@ -579,6 +595,9 @@ impl CloudFilesHook for CloudFilesBridge {
     }
 
     async fn set_pin_state(&self, path: &Path, action: CfPinAction, recurse: bool) -> CoreResult<()> {
+        if self.isolated {
+            return Ok(());
+        }
         let store = self.store.clone();
         let cldapi = Arc::clone(&self.cldapi);
         let path = path.to_path_buf();
@@ -625,6 +644,9 @@ impl CloudFilesHook for CloudFilesBridge {
     }
 
     async fn dehydrate_placeholder(&self, path: &Path) -> CoreResult<()> {
+        if self.isolated {
+            return Ok(());
+        }
         let store = self.store.clone();
         let cldapi = Arc::clone(&self.cldapi);
         let path = path.to_path_buf();

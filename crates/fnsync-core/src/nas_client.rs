@@ -10,9 +10,10 @@ use std::time::Duration;
 use fnsync_proto::auth::{
     gen_reqid, hmac_sign_json, verify_hmac_signed, AppCenterAppInfo, AuthCrypto, FilePathRpcReq,
     GetRsaPubReq, GetRsaPubResp, GetUserStorageReq, NasInfo, SimpleNasRpcReq, SysInfoHostNameResp,
-    SysInfoMachineIdResp, SysInfoTrimVersionResp, UserLoginReq, UserLoginResp, UserTokenLoginReq,
-    UserTokenLoginResp, WsPingReq, DEFAULT_NAS_HTTPS_PORT, DEFAULT_NAS_HTTP_PORT,
-    ERRNO_LOGIN_FAILED, FN_SYNC_PROBE_PATH, MAIN_WEBSOCKET_PATH, SYNC_COMM_ACTION_HEADER,
+    SysInfoMachineIdResp, SysInfoTrimVersionResp, UserLogin2faVerifyReq, UserLoginReq,
+    UserLoginResp, UserTokenLoginReq, UserTokenLoginResp, WsPingReq, DEFAULT_NAS_HTTPS_PORT,
+    DEFAULT_NAS_HTTP_PORT, ERRNO_2FA_CODE_ERROR, ERRNO_IP_BANNED, ERRNO_LOGIN_FAILED,
+    FN_SYNC_PROBE_PATH, MAIN_WEBSOCKET_PATH, SYNC_COMM_ACTION_HEADER,
 };
 use fnsync_proto::http_sync::{build_ws_url, SYNC_COMM_PATH};
 use fnsync_proto::models::{nas_errno, ConnType};
@@ -57,10 +58,10 @@ impl NasClientConfig {
     }
 }
 
-/// Successful password login result including the decrypted Base64 HMAC secret.
+/// Successful password or 2FA login result including the Base64 HMAC secret.
 #[derive(Clone, Debug)]
 pub struct LoginSuccess {
-    /// Raw `user.login` response.
+    /// Raw `user.login` or `user.2fa.loginVerify` response.
     pub resp: UserLoginResp,
     /// Decrypted Base64 HMAC signing secret.
     pub decrypted_secret: String,
@@ -68,6 +69,91 @@ pub struct LoginSuccess {
     pub si: String,
     /// Server RSA public key PEM from `util.crypto.getRSAPub`.
     pub pub_key_pem: String,
+}
+
+/// Intermediate 2FA challenge returned when `user.login` requires TOTP/2FA verification.
+#[derive(Clone, Debug)]
+pub struct TwoFactorChallenge {
+    /// Temporary `accessToken` to submit with `user.2fa.loginVerify`.
+    pub access_token: String,
+    /// Server `si` identifier from `util.crypto.getRSAPub`.
+    pub si: String,
+    /// Server RSA public key PEM from `util.crypto.getRSAPub`.
+    pub pub_key_pem: String,
+    /// NAS host name (when included in `user.login` response).
+    pub host_name: String,
+    /// Masked recovery email hint (when included).
+    pub secure_email: String,
+    /// Whether 2FA is enforced by policy.
+    pub is_enforced: bool,
+    /// Whether TOTP secret is bound on this user.
+    pub is_bound: bool,
+    /// Client device identifier (`did`) used during Step 1.
+    pub device_id: String,
+}
+
+/// Outcome of [`NasClient::login_password`].
+#[derive(Clone, Debug)]
+pub enum LoginOutcome {
+    /// Login completed immediately (no 2FA required or trusted device).
+    Success(LoginSuccess),
+    /// Second factor (`user.2fa.loginVerify`) is required.
+    TwoFactorRequired(TwoFactorChallenge),
+}
+
+/// Resolves a direct-IP or hostname input into `(normalized_addr, effective_tls, scheme_explicit)`.
+///
+/// - Explicit `http://` / `ws://` forces `effective_tls = false`, `scheme_explicit = true`, default `:5666`.
+/// - Explicit `https://` / `wss://` forces `effective_tls = true`, `scheme_explicit = true`, default `:5667`.
+/// - Bare `host:5666` picks `effective_tls = false`, `scheme_explicit = false`.
+/// - Bare `host:5667` picks `effective_tls = true`, `scheme_explicit = false`.
+/// - Bare `host` uses `requested_tls` and appends `:5667` or `:5666`, `scheme_explicit = false`.
+pub fn resolve_direct_target(raw: &str, requested_tls: bool) -> CoreResult<(String, bool, bool)> {
+    let s = raw.trim();
+    let (scheme_tls, scheme_explicit, rest) = if let Some(r) = s.strip_prefix("https://") {
+        (true, true, r)
+    } else if let Some(r) = s.strip_prefix("wss://") {
+        (true, true, r)
+    } else if let Some(r) = s.strip_prefix("http://") {
+        (false, true, r)
+    } else if let Some(r) = s.strip_prefix("ws://") {
+        (false, true, r)
+    } else {
+        (requested_tls, false, s)
+    };
+
+    let host_part = rest.trim_end_matches('/');
+    if host_part.is_empty() {
+        return Err(CoreError::InvalidState("NAS address cannot be empty".into()));
+    }
+
+    let explicit_port = extract_explicit_port(host_part);
+    let effective_tls = if scheme_explicit {
+        scheme_tls
+    } else {
+        match explicit_port {
+            Some(DEFAULT_NAS_HTTP_PORT) => false,
+            Some(DEFAULT_NAS_HTTPS_PORT) => true,
+            _ => requested_tls,
+        }
+    };
+
+    let normalized = normalize_direct_address(host_part, effective_tls)?;
+    Ok((normalized, effective_tls, scheme_explicit))
+}
+
+fn extract_explicit_port(host_part: &str) -> Option<u16> {
+    if host_part.starts_with('[') {
+        host_part
+            .rsplit_once("]:")
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+    } else if host_part.matches(':').count() == 1 {
+        host_part
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+    } else {
+        None
+    }
 }
 
 /// Normalizes a direct-IP or hostname input (`01` §7.1, `03` §1.1), stripping scheme and
@@ -155,6 +241,7 @@ impl NasClient {
         }
         let normalized_addr = normalize_direct_address(&config.address, config.tls)?;
         let http = reqwest::Client::builder()
+            .no_proxy()
             .timeout(config.request_timeout)
             .danger_accept_invalid_certs(config.danger_accept_invalid_certs)
             .build()?;
@@ -366,7 +453,6 @@ impl NasClient {
         mut payload: Value,
         hmac_secret: Option<&str>,
     ) -> CoreResult<Value> {
-        self.connect_ws().await?;
         let reqid = payload
             .get("reqid")
             .and_then(|v| v.as_str())
@@ -384,7 +470,17 @@ impl NasClient {
         } else {
             serde_json::to_string(&payload)?
         };
+        self.send_rpc_raw(reqid, wire_text, hmac_secret).await
+    }
 
+    /// Sends a pre-serialized JSON-RPC payload correlated by `correlation_reqid`.
+    pub async fn send_rpc_raw(
+        &self,
+        correlation_reqid: String,
+        wire_text: String,
+        hmac_secret: Option<&str>,
+    ) -> CoreResult<Value> {
+        self.connect_ws().await?;
         let (tx, rx) = oneshot::channel();
         {
             let guard = self.session.lock().await;
@@ -394,9 +490,13 @@ impl NasClient {
             if let Some(sec) = hmac_secret {
                 *handle.hmac_secret.lock().await = Some(sec.to_string());
             }
-            handle.pending.lock().await.insert(reqid.clone(), tx);
+            handle
+                .pending
+                .lock()
+                .await
+                .insert(correlation_reqid.clone(), tx);
             if handle.outbound_tx.send(Message::Text(wire_text)).is_err() {
-                handle.pending.lock().await.remove(&reqid);
+                handle.pending.lock().await.remove(&correlation_reqid);
                 return Err(CoreError::InvalidState(
                     "failed to queue WS RPC message".into(),
                 ));
@@ -408,9 +508,11 @@ impl NasClient {
             Ok(Err(_)) => Err(CoreError::InvalidState("WS RPC response channel dropped".into())),
             Err(_) => {
                 if let Some(handle) = self.session.lock().await.as_ref() {
-                    handle.pending.lock().await.remove(&reqid);
+                    handle.pending.lock().await.remove(&correlation_reqid);
                 }
-                Err(CoreError::Timeout(format!("NAS RPC reqid={reqid}")))
+                Err(CoreError::Timeout(format!(
+                    "NAS RPC reqid={correlation_reqid}"
+                )))
             }
         }
     }
@@ -427,7 +529,8 @@ impl NasClient {
         let value = serde_json::to_value(req)?;
         let resp_val = self.send_rpc_json(value, hmac_secret).await?;
         check_nas_errno(&resp_val)?;
-        Ok(serde_json::from_value(resp_val)?)
+        let payload = unwrap_data_envelope(&resp_val);
+        Ok(serde_json::from_value(payload)?)
     }
 
     /// Step 1 (`03` §2.3): fetches the NAS RSA public key PEM and `si` session identifier.
@@ -436,43 +539,91 @@ impl NasClient {
         self.send_typed_rpc(&req, None).await
     }
 
-    /// Step 2a (`03` §2.3): performs encrypted `user.login` and decrypts the HMAC `secret`.
+    /// Step 2a (`03` §2.3): performs encrypted `user.login` (without outer `reqid`) and
+    /// returns either [`LoginOutcome::Success`] or [`LoginOutcome::TwoFactorRequired`].
     pub async fn login_password(
         &self,
         username: &str,
         password: &str,
-    ) -> CoreResult<LoginSuccess> {
+    ) -> CoreResult<LoginOutcome> {
+        self.login_password_with_did(username, password, None).await
+    }
+
+    /// Step 2a with an optional client device identifier (`did`) for trusted-device 2FA.
+    pub async fn login_password_with_did(
+        &self,
+        username: &str,
+        password: &str,
+        did: Option<&str>,
+    ) -> CoreResult<LoginOutcome> {
         let rsa_resp = self.get_rsa_pub().await?;
-        let inner = UserLoginReq::new(gen_reqid(), &rsa_resp.si, username, password);
+        let device_id = did
+            .map(str::to_string)
+            .unwrap_or_else(default_client_did);
+        let inner = UserLoginReq::new(gen_reqid(), &rsa_resp.si, username, password)
+            .with_did(device_id.clone());
         let reqid = inner.reqid.clone();
-        let mut encrypted_val = serde_json::to_value(
-            self.crypto.encrypt_params(&rsa_resp.pub_key, &inner)?,
-        )?;
-        // Attach outer reqid so multiplexed WS correlation matches echoed reqid.
-        if let Some(obj) = encrypted_val.as_object_mut() {
-            obj.insert("reqid".to_string(), Value::String(reqid));
+        // Outer envelope MUST NOT inject `reqid` (`{"req":"encrypted","iv":...,"rsa":...,"aes":...}`).
+        let wire_text = serde_json::to_string(&self.crypto.encrypt_params(&rsa_resp.pub_key, &inner)?)?;
+
+        let resp_val = self.send_rpc_raw(reqid, wire_text, None).await?;
+        check_login_errno(&resp_val, "user.login")?;
+        let resp: UserLoginResp = serde_json::from_value(unwrap_data_envelope(&resp_val))?;
+
+        let needs_2fa = (!resp.access_token.is_empty() || resp.secret.is_empty())
+            && ((resp.is_bind_twofa_secret && !resp.is_trusted_device)
+                || (resp.is_twofa_enforced && resp.secret.is_empty()));
+        if needs_2fa {
+            return Ok(LoginOutcome::TwoFactorRequired(TwoFactorChallenge {
+                access_token: resp.access_token,
+                si: rsa_resp.si,
+                pub_key_pem: rsa_resp.pub_key,
+                host_name: resp.host_name,
+                secure_email: resp.secure_email,
+                is_enforced: resp.is_twofa_enforced,
+                is_bound: resp.is_bind_twofa_secret,
+                device_id,
+            }));
         }
 
-        let resp_val = self.send_rpc_json(encrypted_val, None).await?;
-        if let Some(errno) = resp_val.get("errno").and_then(|v| v.as_i64()) {
-            if errno == ERRNO_LOGIN_FAILED {
-                return Err(CoreError::AuthExpired("login_failed (errno=0x20000)".into()));
-            }
-            if errno != 0 {
-                return Err(CoreError::NasRpc {
-                    errno,
-                    message: format!("user.login failed with errno={errno}"),
-                });
-            }
-        }
-        let resp: UserLoginResp = serde_json::from_value(resp_val)?;
-        let decrypted_secret = self.crypto.aes_cbc_decrypt(&resp.secret)?;
+        let decrypted_secret = self.crypto.aes_cbc_decrypt_secret(&resp.secret)?;
         self.set_hmac_secret(Some(decrypted_secret.clone())).await?;
-        Ok(LoginSuccess {
+        Ok(LoginOutcome::Success(LoginSuccess {
             resp,
             decrypted_secret,
             si: rsa_resp.si,
             pub_key_pem: rsa_resp.pub_key,
+        }))
+    }
+
+    /// Step 2a-bis: submits encrypted `user.2fa.loginVerify` to complete 2FA login.
+    pub async fn verify_login_2fa(
+        &self,
+        challenge: &TwoFactorChallenge,
+        code: &str,
+        trust_device: bool,
+    ) -> CoreResult<LoginSuccess> {
+        let inner = UserLogin2faVerifyReq::new(
+            gen_reqid(),
+            &challenge.si,
+            &challenge.access_token,
+            code.trim(),
+            trust_device,
+            &challenge.device_id,
+        );
+        let reqid = inner.reqid.clone();
+        let wire_text =
+            serde_json::to_string(&self.crypto.encrypt_params(&challenge.pub_key_pem, &inner)?)?;
+        let resp_val = self.send_rpc_raw(reqid, wire_text, None).await?;
+        check_login_errno(&resp_val, "user.2fa.loginVerify")?;
+        let resp: UserLoginResp = serde_json::from_value(unwrap_data_envelope(&resp_val))?;
+        let decrypted_secret = self.crypto.aes_cbc_decrypt_secret(&resp.secret)?;
+        self.set_hmac_secret(Some(decrypted_secret.clone())).await?;
+        Ok(LoginSuccess {
+            resp,
+            decrypted_secret,
+            si: challenge.si.clone(),
+            pub_key_pem: challenge.pub_key_pem.clone(),
         })
     }
 
@@ -488,7 +639,19 @@ impl NasClient {
             .send_rpc_json(serde_json::to_value(&req)?, Some(secret_b64))
             .await?;
         check_nas_errno(&resp_val)?;
-        Ok(serde_json::from_value(resp_val)?)
+        Ok(serde_json::from_value(unwrap_data_envelope(&resp_val))?)
+    }
+
+    /// Renews the short-lived `token` on a freshly opened WS session by fetching a live `si`
+    /// from `util.crypto.getRSAPub` before invoking HMAC-signed `user.tokenLogin`.
+    pub async fn token_login_fresh(
+        &self,
+        long_token: &str,
+        secret_b64: &str,
+    ) -> CoreResult<(UserTokenLoginResp, String)> {
+        let rsa = self.get_rsa_pub().await?;
+        let resp = self.token_login(&rsa.si, long_token, secret_b64).await?;
+        Ok((resp, rsa.si))
     }
 
     /// Calls `appcgi.sysinfo.getHostName`.
@@ -610,14 +773,19 @@ async fn dispatch_ws_text(
         if let Some(sec) = guard.as_deref() {
             match verify_hmac_signed(sec, trimmed) {
                 Ok(body) => body,
-                Err(_) => return,
+                Err(e) => {
+                    tracing::warn!(len = trimmed.len(), "NAS WS HMAC verification failed: {e}");
+                    return;
+                }
             }
         } else {
+            tracing::warn!(len = trimmed.len(), "NAS WS received signed frame without HMAC secret");
             return;
         }
     };
 
     let Ok(val) = serde_json::from_str::<Value>(&json_str) else {
+        tracing::warn!(len = json_str.len(), "NAS WS failed to parse JSON text frame");
         return;
     };
     if val.get("res").and_then(|v| v.as_str()) == Some("pong") {
@@ -626,8 +794,77 @@ async fn dispatch_ws_text(
     if let Some(reqid) = val.get("reqid").and_then(|v| v.as_str()) {
         if let Some(tx) = pending.lock().await.remove(reqid) {
             let _ = tx.send(Ok(val));
+        } else {
+            let errno = val.get("errno").and_then(|v| v.as_i64());
+            let keys: Vec<&str> = val
+                .as_object()
+                .map(|m| m.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            tracing::warn!(reqid, ?errno, ?keys, "NAS WS frame had unmatched reqid");
         }
+    } else {
+        let errno = val.get("errno").and_then(|v| v.as_i64());
+        let keys: Vec<&str> = val
+            .as_object()
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        tracing::warn!(?errno, ?keys, "NAS WS frame missing reqid");
     }
+}
+
+fn default_client_did() -> String {
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "FnSyncARM64".into());
+    format!("fnsync-arm64-{host}")
+}
+
+fn unwrap_data_envelope(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let Some(data_obj) = obj.get("data").and_then(|d| d.as_object()) else {
+        return val.clone();
+    };
+    let mut merged = obj.clone();
+    for (k, v) in data_obj {
+        merged.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    Value::Object(merged)
+}
+
+fn extract_nas_error_msg(val: &Value, default_msg: &str) -> String {
+    val.get("errmsg")
+        .or_else(|| val.get("msg"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_msg)
+        .to_string()
+}
+
+fn check_login_errno(val: &Value, method: &str) -> CoreResult<()> {
+    let Some(errno) = val.get("errno").and_then(|v| v.as_i64()) else {
+        return Ok(());
+    };
+    if errno == 0 {
+        return Ok(());
+    }
+    if errno == ERRNO_LOGIN_FAILED {
+        return Err(CoreError::AuthExpired(
+            "Invalid username or password (errno=0x20000)".into(),
+        ));
+    }
+    if errno == ERRNO_2FA_CODE_ERROR {
+        return Err(CoreError::NasRpc {
+            errno,
+            message: "Invalid 2FA verification code (errno=135168)".into(),
+        });
+    }
+    if errno == ERRNO_IP_BANNED {
+        return Err(CoreError::PermissionDenied(
+            "Current IP is temporarily banned due to repeated login failures (errno=131089)".into(),
+        ));
+    }
+    let msg = extract_nas_error_msg(val, &format!("{method} failed with errno={errno}"));
+    Err(CoreError::NasRpc { errno, message: msg })
 }
 
 fn check_nas_errno(val: &Value) -> CoreResult<()> {
@@ -646,11 +883,7 @@ fn check_nas_errno(val: &Value) -> CoreResult<()> {
     if errno == nas_errno::DISK_SPACE_INSUFFICIENT || errno == nas_errno::INSUFFICIENT_CAPACITY {
         return Err(CoreError::StorageFull(format!("nas errno={errno}")));
     }
-    let msg = val
-        .get("msg")
-        .and_then(|v| v.as_str())
-        .unwrap_or("nas rpc failed")
-        .to_string();
+    let msg = extract_nas_error_msg(val, "nas rpc failed");
     Err(CoreError::NasRpc {
         errno,
         message: msg,

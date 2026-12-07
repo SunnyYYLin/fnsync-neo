@@ -36,7 +36,10 @@ pub use hooks::{
     CloudFilesHook, HydrationSink, MemoryHydrationSink, NoopCloudFilesHook,
     PlaceholderCreateRequest, PlaceholderState, PlaceholderUpdateRequest,
 };
-pub use nas_client::{normalize_direct_address, LoginSuccess, NasClient, NasClientConfig};
+pub use nas_client::{
+    normalize_direct_address, resolve_direct_target, LoginOutcome, LoginSuccess, NasClient,
+    NasClientConfig, TwoFactorChallenge,
+};
 pub use scheduler::{
     three_way_diff, EngineEvent, LocalEntryMeta, NetworkRecovery, PathTaskGuard, PathTaskState,
     PerTaskTracker, RemoteEntryMeta, StatusTracker, TaskDispatcher, TaskRunState, TaskStateActor,

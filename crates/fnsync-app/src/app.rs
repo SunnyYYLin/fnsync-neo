@@ -42,8 +42,8 @@ impl AppInstance {
             .get_setting("danger_accept_invalid_certs")
             .ok()
             .flatten()
-            .map(|v| v == "1")
-            .unwrap_or(false);
+            .map(|v| v != "0")
+            .unwrap_or(true);
 
         let bridge = Arc::new(
             CloudFilesBridge::new(store.clone(), runtime.clone(), config.isolated)

@@ -12,10 +12,10 @@ use std::time::Instant;
 use fnsync_core::SyncEngine;
 use fnsync_proto::models::{SyncTotalStatus, TaskStatus};
 use tokio::sync::Notify;
-use windows::core::PCWSTR;
+use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
@@ -250,6 +250,29 @@ impl Drop for TrayContext {
     }
 }
 
+/// Dynamically enables Per-Monitor V2 DPI awareness when `SetProcessDpiAwarenessContext` is available.
+fn enable_per_monitor_v2_dpi_awareness() {
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: *mut core::ffi::c_void =
+        -4isize as *mut core::ffi::c_void;
+    type SetProcessDpiAwarenessContextFn =
+        unsafe extern "system" fn(*mut core::ffi::c_void) -> BOOL;
+
+    let user32_w = to_wide_null("user32.dll");
+    let Ok(user32) = (unsafe { GetModuleHandleW(PCWSTR(user32_w.as_ptr())) }) else {
+        return;
+    };
+    let Some(proc_addr) = (unsafe {
+        GetProcAddress(
+            user32,
+            PCSTR(c"SetProcessDpiAwarenessContext".as_ptr().cast()),
+        )
+    }) else {
+        return;
+    };
+    let set_dpi: SetProcessDpiAwarenessContextFn = unsafe { std::mem::transmute(proc_addr) };
+    let _ = unsafe { set_dpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
 /// Runs the Win32 tray message loop on the calling thread until Exit or `shutdown_notify`.
 pub fn run_tray_loop(
     engine: Arc<SyncEngine>,
@@ -257,6 +280,7 @@ pub fn run_tray_loop(
     dashboard_url: String,
     shutdown_notify: Arc<Notify>,
 ) -> Result<(), String> {
+    enable_per_monitor_v2_dpi_awareness();
     let ok_icon = match load_provider_icon() {
         Some(icon) => icon,
         None => create_badge_icon(TrayBadge::Ok)?,

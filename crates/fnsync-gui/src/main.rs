@@ -212,6 +212,17 @@ fn acquire_single_instance(mode: &str) -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard(handle))
 }
 
+/// Computes the bottom-right physical `(x, y)` coordinates for the bar flyout window within `work` at `scale`.
+pub fn compute_bar_window_position(work: RECT, scale: f64) -> (i32, i32) {
+    let pw = (BAR_WINDOW_WIDTH * scale).round() as i32;
+    let ph = (BAR_WINDOW_HEIGHT * scale).round() as i32;
+    let margin_x = (12.0 * scale).round() as i32;
+    let margin_y = (12.0 * scale).round() as i32;
+    let x = (work.right - pw - margin_x).max(work.left + 8);
+    let y = (work.bottom - ph - margin_y).max(work.top + 8);
+    (x, y)
+}
+
 fn get_work_area(anchor_x: Option<i32>, anchor_y: Option<i32>) -> RECT {
     let pt = match (anchor_x, anchor_y) {
         (Some(x), Some(y)) => POINT { x, y },
@@ -533,19 +544,13 @@ fn main() {
                         .visible(false)
                         .build()?;
 
-                let work = get_work_area(setup_config.anchor_x, setup_config.anchor_y);
+                let work = get_work_area(None, None);
                 let _ = bar_win.set_position(Position::Physical(PhysicalPosition::new(
                     work.left + 8,
                     work.top + 8,
                 )));
                 let scale = bar_win.scale_factor().unwrap_or(1.0);
-                let pw = (BAR_WINDOW_WIDTH * scale).round() as i32;
-                let ph = (BAR_WINDOW_HEIGHT * scale).round() as i32;
-                let ax = setup_config.anchor_x.unwrap_or(work.right - pw / 2 - 12);
-                let min_x = work.left + 8;
-                let max_x = (work.right - pw - 12).max(min_x);
-                let x = (ax - pw / 2).clamp(min_x, max_x);
-                let y = (work.bottom - ph - 10).max(work.top + 8);
+                let (x, y) = compute_bar_window_position(work, scale);
                 let _ = bar_win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
                 let _ = bar_win.show();
                 let _ = bar_win.set_focus();
@@ -696,5 +701,24 @@ mod tests {
                 anchor_y: None,
             }
         );
+    }
+
+    #[test]
+    fn compute_bar_window_position_anchors_bottom_right_at_hidpi() {
+        let work_1x = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        assert_eq!(compute_bar_window_position(work_1x, 1.0), (1508, 504));
+
+        let work_hidpi = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1500,
+        };
+        assert_eq!(compute_bar_window_position(work_hidpi, 2.25), (1633, 312));
     }
 }

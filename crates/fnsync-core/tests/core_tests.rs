@@ -518,6 +518,20 @@ fn filter_engine_and_conflict_naming() {
         engine.evaluate(&conflict, false, Some(500), false),
         FilterDecision::Ignore(FilterReason::TempOrConflictFile)
     );
+
+    let default_engine = FilterEngine::new(FilterRule::default(), Vec::new()).unwrap();
+    assert_eq!(
+        default_engine.evaluate("re-fnsync.png", false, Some(469_504), false),
+        FilterDecision::Allow
+    );
+    assert_eq!(
+        default_engine.evaluate(".re-fnsync.png.fnsync_tmp", false, Some(469_504), false),
+        FilterDecision::Ignore(FilterReason::TempOrConflictFile)
+    );
+    assert_eq!(
+        default_engine.evaluate("upload.fnpart", false, Some(1024), false),
+        FilterDecision::Ignore(FilterReason::TempOrConflictFile)
+    );
 }
 
 #[test]

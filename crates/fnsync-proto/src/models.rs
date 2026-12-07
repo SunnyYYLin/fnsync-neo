@@ -467,7 +467,10 @@ pub const MAX_FILTER_SIZE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 pub const FILTER_EXT_EMPTY_SENTINEL: &str = "~#0";
 
 /// Built-in temporary / conflict filename regex (`file_filter.rs` @ `0x1426cb103`).
-pub const BUILTIN_TEMP_FILE_REGEX: &str = r"(?i)(.*\.crdownload$|.*冲突副本.*|.*Conflicted Copy.*|.*の競合コピー.*|^Icon\r$|.*sync_temp_dir.*|.*FNSYNC.*|.*\.tmp$|.*\.temp$|^#.*)";
+///
+/// Upstream's overly-broad `.*FNSYNC.*` was narrowed to internal `.fnsync*` / `.fnsync_tmp` / `.fnpart`
+/// temp/staging files so legitimate user filenames containing `fnsync` (e.g. `re-fnsync.png`) are not ignored.
+pub const BUILTIN_TEMP_FILE_REGEX: &str = r"(?i)(.*\.crdownload$|.*冲突副本.*|.*Conflicted Copy.*|.*の競合コピー.*|^Icon\r$|.*sync_temp_dir.*|^\.fnsync.*|.*\.fnsync_tmp$|.*\.fnpart$|.*\.tmp$|.*\.temp$|^#.*)";
 
 /// Built-in Safari `.download` package regex (`file_filter.rs` @ `0x1426cb1b0`).
 pub const BUILTIN_SAFARI_DOWNLOAD_REGEX: &str = r".*[/\\][^/\\]*\.download([/\\].*|$)";

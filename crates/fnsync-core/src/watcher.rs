@@ -139,6 +139,7 @@ impl FsWatcher {
         watcher.watch(&root, RecursiveMode::Recursive)?;
 
         let debounce_win = config.debounce_window;
+        let max_debounce = Duration::from_secs(2).max(debounce_win);
         let debouncer_task = tokio::spawn(async move {
             let mut pending: BTreeMap<String, CoalescedOp> = BTreeMap::new();
             let mut rename_from: Option<String> = None;
@@ -168,7 +169,9 @@ impl FsWatcher {
                     continue;
                 }
 
-                let deadline = tokio::time::Instant::now() + debounce_win;
+                let burst_start = tokio::time::Instant::now();
+                let max_deadline = burst_start + max_debounce;
+                let mut deadline = (burst_start + debounce_win).min(max_deadline);
                 loop {
                     if *shutdown_rx.borrow_and_update() {
                         return;
@@ -179,7 +182,9 @@ impl FsWatcher {
                         maybe = raw_rx.recv() => {
                             match maybe {
                                 Some(Ok(ev)) => {
-                                    ingest_event(&root, &filter, &echo_clone, ev, &mut pending, &mut rename_from, &mut pending_renames);
+                                    if ingest_event(&root, &filter, &echo_clone, ev, &mut pending, &mut rename_from, &mut pending_renames) {
+                                        deadline = (tokio::time::Instant::now() + debounce_win).min(max_deadline);
+                                    }
                                 }
                                 Some(Err(e)) => {
                                     tracing::warn!("fs watcher error: {e}");
@@ -265,7 +270,7 @@ fn ingest_event(
     pending: &mut BTreeMap<String, CoalescedOp>,
     rename_from: &mut Option<String>,
     pending_renames: &mut Vec<LocalFsEvent>,
-) {
+) -> bool {
     use notify::event::{ModifyKind, RenameMode};
 
     // Handle paired Windows ReadDirectoryChangesW rename events.
@@ -276,17 +281,18 @@ fn ingest_event(
                     if let Some(rel) = to_rel(root, p) {
                         if !echo.is_suppressed(&rel) {
                             *rename_from = Some(rel);
+                            return true;
                         }
                     }
                 }
-                return;
+                return false;
             }
             RenameMode::To => {
                 if let Some(p) = ev.paths.first() {
                     if let Some(dst_rel) = to_rel(root, p) {
                         if echo.is_suppressed(&dst_rel) {
                             *rename_from = None;
-                            return;
+                            return false;
                         }
                         let (is_dir, size, is_symlink) = probe_fs_meta(p);
                         if filter
@@ -295,8 +301,9 @@ fn ingest_event(
                         {
                             if let Some(src) = rename_from.take() {
                                 pending.insert(src, CoalescedOp::Remove);
+                                return true;
                             }
-                            return;
+                            return false;
                         }
                         if let Some(src_rel) = rename_from.take() {
                             pending.remove(&src_rel);
@@ -309,16 +316,17 @@ fn ingest_event(
                         } else {
                             merge_op(pending, dst_rel, CoalescedOp::Create { is_dir });
                         }
+                        return true;
                     }
                 }
-                return;
+                return false;
             }
             RenameMode::Both if ev.paths.len() >= 2 => {
                 if let (Some(src), Some(dst)) =
                     (to_rel(root, &ev.paths[0]), to_rel(root, &ev.paths[1]))
                 {
                     if echo.is_suppressed(&src) || echo.is_suppressed(&dst) {
-                        return;
+                        return false;
                     }
                     let (is_dir, size, is_symlink) = probe_fs_meta(&ev.paths[1]);
                     if filter.evaluate(&dst, is_dir, size, is_symlink).is_allowed() {
@@ -329,14 +337,16 @@ fn ingest_event(
                             dst_rel_path: dst,
                             is_dir,
                         });
+                        return true;
                     }
                 }
-                return;
+                return false;
             }
             _ => {}
         }
     }
 
+    let mut accepted = false;
     for path in &ev.paths {
         let Some(rel) = to_rel(root, path) else {
             continue;
@@ -349,6 +359,7 @@ fn ingest_event(
                 let (is_dir, size, is_symlink) = probe_fs_meta(path);
                 if filter.evaluate(&rel, is_dir, size, is_symlink).is_allowed() {
                     merge_op(pending, rel, CoalescedOp::Create { is_dir });
+                    accepted = true;
                 }
             }
             EventKind::Modify(_) => {
@@ -358,14 +369,17 @@ fn ingest_event(
                 }
                 if filter.evaluate(&rel, false, size, is_symlink).is_allowed() {
                     merge_op(pending, rel, CoalescedOp::Modify);
+                    accepted = true;
                 }
             }
             EventKind::Remove(_) if filter.evaluate(&rel, false, None, false).is_allowed() => {
                 merge_op(pending, rel, CoalescedOp::Remove);
+                accepted = true;
             }
             _ => {}
         }
     }
+    accepted
 }
 
 fn merge_op(map: &mut BTreeMap<String, CoalescedOp>, rel_path: String, next: CoalescedOp) {
@@ -384,9 +398,47 @@ fn merge_op(map: &mut BTreeMap<String, CoalescedOp>, rel_path: String, next: Coa
 }
 
 fn to_rel(root: &Path, full: &Path) -> Option<String> {
-    let rel = full.strip_prefix(root).ok()?;
-    let s = normalize_rel_path(&rel.to_string_lossy());
-    Some(s)
+    if let Ok(rel) = full.strip_prefix(root) {
+        return Some(normalize_rel_path(&rel.to_string_lossy()));
+    }
+    #[cfg(windows)]
+    {
+        strip_prefix_case_insensitive(root, full)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(any(windows, test))]
+fn strip_prefix_case_insensitive(root: &Path, full: &Path) -> Option<String> {
+    let normalize_for_prefix = |p: &Path| -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        s.strip_prefix("//?/").unwrap_or(&s).to_string()
+    };
+
+    let root_s = normalize_for_prefix(root);
+    let root_trimmed = root_s.trim_end_matches('/');
+    let full_s = normalize_for_prefix(full);
+
+    let mut full_iter = full_s.char_indices();
+    let mut split_idx = 0usize;
+
+    for rc in root_trimmed.chars() {
+        let (idx, fc) = full_iter.next()?;
+        if !rc.to_lowercase().eq(fc.to_lowercase()) {
+            return None;
+        }
+        split_idx = idx + fc.len_utf8();
+    }
+
+    let rest = &full_s[split_idx..];
+    if rest.is_empty() || rest.starts_with('/') || root_trimmed.ends_with(':') {
+        Some(normalize_rel_path(rest))
+    } else {
+        None
+    }
 }
 
 fn probe_fs_meta(path: &Path) -> (bool, Option<u64>, bool) {
@@ -398,5 +450,85 @@ fn probe_fs_meta(path: &Path) -> (bool, Option<u64>, bool) {
             (is_dir, size, is_symlink)
         }
         Err(_) => (false, None, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fnsync_proto::models::FilterRule;
+
+    #[test]
+    fn to_rel_case_insensitive_preserves_filename_casing() {
+        let root = Path::new(r"c:\users\sunny\SyncRoot");
+        let full = Path::new(r"C:\Users\Sunny\syncroot\SubFolder\MyReport_V2.TXT");
+        let rel = strip_prefix_case_insensitive(root, full).unwrap();
+        assert_eq!(rel, "SubFolder/MyReport_V2.TXT");
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                to_rel(root, full).as_deref(),
+                Some("SubFolder/MyReport_V2.TXT")
+            );
+            assert_eq!(
+                to_rel(Path::new(r"c:\sync"), Path::new(r"C:\SYNC")).as_deref(),
+                Some("")
+            );
+            assert_eq!(
+                to_rel(Path::new(r"c:\sync"), Path::new(r"C:\sync2\file.txt")),
+                None
+            );
+            assert_eq!(
+                to_rel(
+                    Path::new(r"\\?\c:\sync"),
+                    Path::new(r"C:\Sync\Nested\Item.Bin")
+                )
+                .as_deref(),
+                Some("Nested/Item.Bin")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sliding_debounce_coalesces_burst_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let filter = Arc::new(FilterEngine::new(FilterRule::default(), Vec::new()).unwrap());
+        let (watcher, mut rx) = FsWatcher::start(
+            dir.path().to_path_buf(),
+            filter,
+            FsWatcherConfig {
+                debounce_window: Duration::from_millis(120),
+                echo_ttl: Duration::from_secs(1),
+            },
+        )
+        .unwrap();
+
+        let target = dir.path().join("BurstCopy.bin");
+        // Emit 4 writes spaced 50ms apart (~150ms total > 120ms fixed debounce, < 2s max_debounce).
+        std::fs::write(&target, b"chunk1").unwrap();
+        for chunk in [b"chunk1-2".as_slice(), b"chunk1-2-3", b"chunk1-2-3-4"] {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            std::fs::write(&target, chunk).unwrap();
+        }
+
+        let batch = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for coalesced batch")
+            .expect("watcher channel closed");
+
+        assert_eq!(batch.len(), 1, "expected burst writes to coalesce into 1 event: {batch:?}");
+        assert!(matches!(
+            &batch[0],
+            LocalFsEvent::Create { rel_path, is_dir: false }
+                | LocalFsEvent::Modify { rel_path }
+                if rel_path == "BurstCopy.bin"
+        ));
+
+        // No trailing duplicate batch should follow once writes have stopped.
+        let trailing = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await;
+        assert!(trailing.is_err(), "unexpected trailing batch: {trailing:?}");
+
+        watcher.shutdown().await;
     }
 }

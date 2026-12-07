@@ -211,6 +211,8 @@ pub struct SyncResponseMeta {
     pub result: Option<String>,
     /// `x-version` server file version.
     pub version: Option<i64>,
+    /// `x-sync-content-version` server content version.
+    pub content_version: Option<i64>,
     /// `x-fctime` server creation timestamp (Unix seconds).
     pub fctime: Option<u64>,
     /// `x-fmtime` server modification timestamp (Unix seconds).
@@ -243,6 +245,7 @@ impl SyncResponseMeta {
                 .and_then(|b64| ServerSettings::decode_header(&b64).ok()),
             result: get_str(headers::X_RESULT),
             version: get_i64(headers::X_VERSION),
+            content_version: get_i64(headers::X_SYNC_CONTENT_VERSION),
             fctime: get_u64(headers::X_FCTIME),
             fmtime: get_u64(headers::X_FMTIME),
             content_offset: get_u64(headers::X_CONTENT_OFFSET),
@@ -853,6 +856,12 @@ fn map_http_error(status: u16, body: String) -> CoreError {
     if status == 403 || lower.contains("no perm") || lower.contains("pemdenied") {
         return CoreError::PermissionDenied(format!("HTTP {status}: {body}"));
     }
+    if status == 406 {
+        return CoreError::SyncHttp {
+            status,
+            message: body,
+        };
+    }
     if lower.contains("disk quota exceeded") || lower.contains("no space left") {
         return CoreError::StorageFull(body);
     }
@@ -865,5 +874,32 @@ fn map_http_error(status: u16, body: String) -> CoreError {
     CoreError::SyncHttp {
         status,
         message: body,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_response_meta_parses_content_version_and_406_mapping() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(headers::X_VERSION, HeaderValue::from_static("12"));
+        hdrs.insert(
+            headers::X_SYNC_CONTENT_VERSION,
+            HeaderValue::from_static("7"),
+        );
+        let meta = SyncResponseMeta::from_headers(&hdrs);
+        assert_eq!(meta.version, Some(12));
+        assert_eq!(meta.content_version, Some(7));
+
+        let err = map_http_error(406, "checksum_eq=false".to_string());
+        assert!(matches!(
+            err,
+            CoreError::SyncHttp {
+                status: 406,
+                ref message
+            } if message == "checksum_eq=false"
+        ));
     }
 }

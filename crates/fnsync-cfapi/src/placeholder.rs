@@ -1,6 +1,8 @@
 //! CFAPI placeholder creation, inspection, dehydration, and Pin/In-Sync state machine (`04` §4).
 
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 use fnsync_proto::{CfInSyncState, CfPinAction, CfPinState, PlaceholderIdentity};
 use windows::core::PCWSTR;
@@ -18,9 +20,9 @@ use windows::Win32::Storage::CloudFilters::{
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FindClose, FindFirstFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_WRITE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WIN32_FIND_DATAW,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+    WIN32_FIND_DATAW, WRITE_DAC,
 };
-use windows::Win32::Storage::FileSystem::WRITE_DAC;
 
 use crate::cldapi::{CfPlaceholderInfo, CldApi, Win32Handle};
 use crate::error::{CfError, CfResult};
@@ -38,6 +40,24 @@ pub const UPDATE_FLAGS_DEHYDRATE: i32 =
 
 /// Access mask used by `menu_cfapi_action` (`04` §4.5: `0x120116`).
 const MENU_ACTION_ACCESS: u32 = 0x0012_0116;
+
+/// Backoff delays (ms) for transient sharing/lock/access errors during placeholder conversion/in-sync.
+const PLACEHOLDER_RETRY_DELAYS_MS: [u64; 5] = [100, 250, 500, 1000, 1500];
+
+const HR_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
+const HR_PATH_NOT_FOUND: i32 = 0x8007_0003_u32 as i32;
+const HR_ACCESS_DENIED: i32 = 0x8007_0005_u32 as i32;
+const HR_SHARING_VIOLATION: i32 = 0x8007_0020_u32 as i32;
+const HR_LOCK_VIOLATION: i32 = 0x8007_0021_u32 as i32;
+const HR_CLOUD_FILE_IN_USE: i32 = 0x8007_017c_u32 as i32;
+
+const CONVERT_ACCESS_MODES: [u32; 3] = [
+    WRITE_DAC.0,
+    FILE_GENERIC_WRITE.0,
+    WRITE_DAC.0 | FILE_WRITE_ATTRIBUTES.0,
+];
+
+const IN_SYNC_ACCESS_MODES: [u32; 2] = [WRITE_DAC.0, FILE_GENERIC_WRITE.0];
 
 /// Input specification for creating a file or directory placeholder via [`create_placeholders`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +178,89 @@ fn open_write_dac_with_fallback(path: &Path, fallback_access: u32) -> CfResult<W
     open_path_handle(path, WRITE_DAC.0).or_else(|_| open_path_handle(path, fallback_access))
 }
 
+fn error_hresult_code(err: &CfError) -> Option<i32> {
+    match err {
+        CfError::HResult { hr, .. } | CfError::RetryExhausted { last_hr: hr, .. } => Some(*hr),
+        CfError::Win32 { code, .. } => Some((0x8007_0000_u32 | (*code & 0xFFFF)) as i32),
+        _ => None,
+    }
+}
+
+fn is_path_missing_err(err: &CfError) -> bool {
+    matches!(
+        error_hresult_code(err),
+        Some(HR_FILE_NOT_FOUND | HR_PATH_NOT_FOUND)
+    )
+}
+
+fn is_transient_placeholder_err(err: &CfError, allow_access_denied: bool) -> bool {
+    let Some(hr) = error_hresult_code(err) else {
+        return false;
+    };
+    hr == HR_SHARING_VIOLATION
+        || hr == HR_LOCK_VIOLATION
+        || hr == HR_CLOUD_FILE_IN_USE
+        || (allow_access_denied && hr == HR_ACCESS_DENIED)
+}
+
+/// Runs `op` across `access_modes`, retrying up to 5 times with exponential backoff on transient
+/// Explorer/Defender sharing, lock, or first-mode access-denied errors.
+fn run_with_access_fallback_and_retry<T>(
+    path: &Path,
+    access_modes: &[u32],
+    mut op: impl FnMut(HANDLE) -> CfResult<T>,
+) -> CfResult<T> {
+    let mut last_err: Option<CfError> = None;
+
+    for next_delay_ms in PLACEHOLDER_RETRY_DELAYS_MS
+        .iter()
+        .copied()
+        .map(Some)
+        .chain(std::iter::once(None))
+    {
+        let mut should_retry = false;
+
+        for (mode_idx, &desired_access) in access_modes.iter().enumerate() {
+            let allow_access_denied = mode_idx == 0;
+            let handle = match open_path_handle(path, desired_access) {
+                Ok(h) => h,
+                Err(err) => {
+                    if is_path_missing_err(&err) {
+                        return Err(err);
+                    }
+                    if is_transient_placeholder_err(&err, allow_access_denied) {
+                        should_retry = true;
+                    }
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+
+            match op(handle.raw()) {
+                Ok(val) => return Ok(val),
+                Err(err) => {
+                    if is_transient_placeholder_err(&err, allow_access_denied) {
+                        should_retry = true;
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if should_retry {
+            if let Some(delay_ms) = next_delay_ms {
+                thread::sleep(Duration::from_millis(delay_ms));
+                continue;
+            }
+        }
+        break;
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        CfError::InvalidArgument("no access modes provided for placeholder operation".to_string())
+    }))
+}
+
 /// Creates one or more placeholders under `base_dir` via `CfCreatePlaceholders`.
 pub fn create_placeholders(
     cldapi: &CldApi,
@@ -246,26 +349,26 @@ pub fn convert_to_placeholder(
     identity: &PlaceholderIdentity,
     mark_in_sync: bool,
 ) -> CfResult<i64> {
-    let handle = open_write_dac_with_fallback(path, FILE_GENERIC_WRITE.0)?;
     let id_bytes = identity.to_json_bytes()?;
     let flags: CF_CONVERT_FLAGS = if mark_in_sync {
         CF_CONVERT_FLAG_MARK_IN_SYNC
     } else {
         CF_CONVERT_FLAG_NONE
     };
-    cldapi.convert_to_placeholder(handle.raw(), Some(&id_bytes), flags)
+    run_with_access_fallback_and_retry(path, &CONVERT_ACCESS_MODES, |handle| {
+        cldapi.convert_to_placeholder(handle, Some(&id_bytes), flags)
+    })
 }
 
 /// Marks a placeholder In-Sync (`CF_IN_SYNC_STATE_IN_SYNC`) and notifies Explorer (`04` §4.6).
 pub fn mark_placeholder_in_sync(cldapi: &CldApi, path: &Path) -> CfResult<()> {
-    {
-        let handle = open_write_dac_with_fallback(path, FILE_GENERIC_WRITE.0)?;
+    run_with_access_fallback_and_retry(path, &IN_SYNC_ACCESS_MODES, |handle| {
         cldapi.set_in_sync_state(
-            handle.raw(),
+            handle,
             CF_IN_SYNC_STATE(CfInSyncState::InSync as i32),
             CF_SET_IN_SYNC_FLAG_NONE,
-        )?;
-    }
+        )
+    })?;
     notify_update_item(path);
     Ok(())
 }
@@ -367,4 +470,57 @@ pub fn sync_placeholder_state(cldapi: &CldApi, path: &Path) -> CfResult<()> {
 pub fn revert_placeholder(cldapi: &CldApi, path: &Path) -> CfResult<()> {
     let handle = open_write_dac_with_fallback(path, FILE_GENERIC_WRITE.0)?;
     cldapi.revert_placeholder(handle.raw(), CF_REVERT_FLAG_NONE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn transient_error_classification_respects_first_access_mode() {
+        let sharing = CfError::from_hresult("CfConvertToPlaceholder", windows_core::HRESULT(HR_SHARING_VIOLATION));
+        let lock = CfError::from_hresult("CfConvertToPlaceholder", windows_core::HRESULT(HR_LOCK_VIOLATION));
+        let in_use = CfError::from_hresult("CfConvertToPlaceholder", windows_core::HRESULT(HR_CLOUD_FILE_IN_USE));
+        let denied = CfError::from_hresult("CfConvertToPlaceholder", windows_core::HRESULT(HR_ACCESS_DENIED));
+        let invalid_arg = CfError::from_hresult("CfConvertToPlaceholder", windows_core::HRESULT(0x8007_0057_u32 as i32));
+
+        assert!(is_transient_placeholder_err(&sharing, false));
+        assert!(is_transient_placeholder_err(&lock, false));
+        assert!(is_transient_placeholder_err(&in_use, false));
+        assert!(is_transient_placeholder_err(&denied, true));
+        assert!(!is_transient_placeholder_err(&denied, false));
+        assert!(!is_transient_placeholder_err(&invalid_arg, true));
+    }
+
+    #[test]
+    fn access_fallback_recovers_when_write_dac_op_fails() {
+        let dir = std::env::temp_dir().join(format!("fnsync_cfapi_ph_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("Sample.exe");
+        std::fs::write(&file_path, b"mz").unwrap();
+
+        let calls = Cell::new(0u32);
+        let res = run_with_access_fallback_and_retry(&file_path, &CONVERT_ACCESS_MODES, |_| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            match n {
+                1 => Err(CfError::from_hresult(
+                    "CfConvertToPlaceholder",
+                    windows_core::HRESULT(HR_ACCESS_DENIED),
+                )),
+                2 => Err(CfError::from_hresult(
+                    "CfConvertToPlaceholder",
+                    windows_core::HRESULT(HR_SHARING_VIOLATION),
+                )),
+                _ => Ok(42i64),
+            }
+        });
+
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(res.unwrap(), 42);
+        assert_eq!(calls.get(), 3, "should fall through all 3 access modes on attempt 0");
+    }
 }

@@ -635,7 +635,7 @@ impl CloudFilesHook for CloudFilesBridge {
         tokio::task::spawn_blocking(move || {
             if !is_placeholder(&cldapi, &path).unwrap_or(false) {
                 if let Some(task) = find_task_for_path(&store, &path)? {
-                    let rel = strip_task_rel_path(&task, &path)?;
+                    let rel = strip_task_rel_path_preserve_case(&task, &path)?;
                     if !rel.is_empty() {
                         let node_type = if path.is_dir() {
                             NodeType::Dir
@@ -646,14 +646,14 @@ impl CloudFilesHook for CloudFilesBridge {
                         let identity = PlaceholderIdentity::new(task.id as u64, node_id.clone());
                         convert_to_placeholder(&cldapi, &path, &identity, true)
                             .map_err(cf_err_to_core)?;
-                        if let Ok(Some(mut rec)) = store.get_file_node(task.id, &node_id) {
+                        if let Some(mut rec) = store.get_file_node(task.id, &node_id)? {
                             let file_index = get_placeholder_info(&cldapi, &path)
                                 .ok()
                                 .and_then(|info| (info.file_id > 0).then_some(info.file_id as u64));
                             rec.node.file_index = file_index.or(rec.node.file_index);
                             rec.cf_in_sync = CfInSyncState::InSync as i32;
                             rec.hydrated = true;
-                            let _ = store.upsert_file_node(&rec);
+                            store.upsert_file_node(&rec)?;
                         }
                     }
                 }
@@ -662,15 +662,15 @@ impl CloudFilesHook for CloudFilesBridge {
                 if let Ok(info) = get_placeholder_info(&cldapi, &path) {
                     if let Ok(id) = info.parse_identity() {
                         let task_id = id.task_id as i64;
-                        if let Ok(Some(node)) = store.get_file_node(task_id, &id.node_id) {
-                            let _ = store.update_node_cf_state(
+                        if let Some(node) = store.get_file_node(task_id, &id.node_id)? {
+                            store.update_node_cf_state(
                                 task_id,
                                 &node.node.id,
                                 node.cf_pin_state,
                                 CfInSyncState::InSync as i32,
                                 info.is_hydrated() || node.hydrated,
                                 0,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -1166,21 +1166,47 @@ fn first_task_for_files(store: &Store, files: &[String]) -> CoreResult<Option<Ta
 }
 
 fn strip_task_rel_path(task: &Task, local_path: &Path) -> CoreResult<String> {
-    let root = normalize_win_path(Path::new(&task.pc_path));
-    let full = normalize_win_path(local_path);
-    let rel = full
-        .strip_prefix(&root)
-        .unwrap_or(&full)
-        .trim_start_matches('\\')
-        .replace('\\', "/");
-    Ok(rel)
+    strip_task_rel_path_preserve_case(task, local_path)
 }
 
-fn normalize_win_path(p: &Path) -> String {
+/// Strips `task.pc_path` prefix case-insensitively on Windows while preserving original casing
+/// in the returned forward-slash relative path segments.
+fn strip_task_rel_path_preserve_case(task: &Task, local_path: &Path) -> CoreResult<String> {
+    let root_raw = normalize_win_path_preserve_case(Path::new(&task.pc_path));
+    let full_raw = normalize_win_path_preserve_case(local_path);
+    let root_lower = root_raw.to_ascii_lowercase();
+    let full_lower = full_raw.to_ascii_lowercase();
+
+    if full_lower == root_lower {
+        return Ok(String::new());
+    }
+
+    if !root_lower.is_empty()
+        && full_lower.starts_with(&root_lower)
+        && full_lower.as_bytes().get(root_lower.len()) == Some(&b'\\')
+    {
+        let rel = full_raw[root_lower.len()..]
+            .trim_start_matches('\\')
+            .replace('\\', "/");
+        return Ok(rel);
+    }
+
+    Err(CoreError::InvalidState(format!(
+        "path '{}' is outside sync root '{}'",
+        local_path.display(),
+        task.pc_path
+    )))
+}
+
+fn normalize_win_path_preserve_case(p: &Path) -> String {
     p.to_string_lossy()
         .replace('/', "\\")
         .trim_end_matches('\\')
-        .to_ascii_lowercase()
+        .to_string()
+}
+
+fn normalize_win_path(p: &Path) -> String {
+    normalize_win_path_preserve_case(p).to_ascii_lowercase()
 }
 
 struct OwnedWinHandle(HANDLE);
@@ -1222,4 +1248,50 @@ fn open_path_raw(path: &Path, desired_access: u32) -> CfResult<OwnedWinHandle> {
 
 fn open_write_dac_fallback(path: &Path, fallback_access: u32) -> CfResult<OwnedWinHandle> {
     open_path_raw(path, WRITE_DAC.0).or_else(|_| open_path_raw(path, fallback_access))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fnsync_proto::models::SyncMode;
+
+    fn sample_task(pc_path: &str) -> Task {
+        Task {
+            id: 1,
+            nas_acc_id: 1,
+            name: "Demo".to_string(),
+            address: "nas.local".to_string(),
+            conn_type: "lan".to_string(),
+            uuid: "task-uuid-1".to_string(),
+            identifier: "FnSync!Task-1".to_string(),
+            mode: SyncMode::Bisynchronous,
+            nas_path: "/Demo".to_string(),
+            pc_path: pc_path.to_string(),
+            status: 1,
+            is_init_sync: 1,
+            created_at: 0,
+            updated_at: 0,
+            open_cloud: 1,
+        }
+    }
+
+    #[test]
+    fn strip_task_rel_path_preserve_case_keeps_original_casing() {
+        let task = sample_task(r"C:\Users\Sunny\SyncRoot\");
+        let path = Path::new("c:/users/sunny/syncroot/SubDir/Antigravity-arm64.exe");
+        let rel = strip_task_rel_path_preserve_case(&task, path).expect("should match prefix");
+        assert_eq!(rel, "SubDir/Antigravity-arm64.exe");
+
+        let exact_root = Path::new(r"c:\users\sunny\syncroot");
+        assert_eq!(
+            strip_task_rel_path_preserve_case(&task, exact_root).expect("exact root"),
+            ""
+        );
+
+        let sibling = Path::new(r"C:\Users\Sunny\SyncRoot2\file.txt");
+        assert!(
+            strip_task_rel_path_preserve_case(&task, sibling).is_err(),
+            "sibling prefix must not match"
+        );
+    }
 }

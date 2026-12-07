@@ -75,6 +75,7 @@ struct TaskRuntime {
     task: Task,
     sync_client: Option<SyncClient>,
     event_ws: Option<Arc<EventWsClient>>,
+    echo: Option<EchoSuppressor>,
     shutdown_tx: watch::Sender<bool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -91,6 +92,7 @@ pub struct SyncEngine {
     bandwidth: BandwidthControl,
     recovery: NetworkRecovery,
     runtimes: Arc<RwLock<HashMap<i64, Arc<Mutex<TaskRuntime>>>>>,
+    task_locks: RwLock<HashMap<i64, Arc<Mutex<()>>>>,
 }
 
 impl SyncEngine {
@@ -125,6 +127,7 @@ impl SyncEngine {
             bandwidth,
             recovery: NetworkRecovery::default(),
             runtimes: Arc::new(RwLock::new(HashMap::new())),
+            task_locks: RwLock::new(HashMap::new()),
         };
         engine.load_speed_limits_from_store();
         engine
@@ -228,8 +231,26 @@ impl SyncEngine {
         Ok(())
     }
 
+    async fn task_lock(&self, task_id: i64) -> Arc<Mutex<()>> {
+        if let Some(lock) = self.task_locks.read().await.get(&task_id).cloned() {
+            return lock;
+        }
+        let mut map = self.task_locks.write().await;
+        Arc::clone(map.entry(task_id).or_insert_with(|| Arc::new(Mutex::new(()))))
+    }
+
     /// Starts a sync task by ID (initializes Cloud Files if `open_cloud == 1`, starts watcher & NAS WS).
     pub async fn start_task(&self, task_id: i64) -> CoreResult<()> {
+        let lock = self.task_lock(task_id).await;
+        let _guard = lock.lock().await;
+        self.start_task_locked(task_id).await
+    }
+
+    async fn start_task_locked(&self, task_id: i64) -> CoreResult<()> {
+        if self.runtimes.read().await.contains_key(&task_id) {
+            self.stop_runtime_locked(task_id).await;
+        }
+
         let task = self
             .store
             .get_task(task_id)?
@@ -282,6 +303,7 @@ impl SyncEngine {
             task: task.clone(),
             sync_client: None,
             event_ws: None,
+            echo: Some(echo.clone()),
             shutdown_tx,
             worker: None,
         }));
@@ -403,6 +425,8 @@ impl SyncEngine {
 
         // Spawn event-driven actor loop (zero periodic polling when idle).
         let store = self.store.clone();
+        let config = self.config.clone();
+        let bandwidth = self.bandwidth.clone();
         let status = self.status.clone();
         let task_state = self.task_state.clone();
         let dispatcher = self.dispatcher.clone();
@@ -410,10 +434,12 @@ impl SyncEngine {
         let recovery = self.recovery.clone();
         let rt_weak = Arc::downgrade(&rt_arc);
         let task_clone = task.clone();
+        let filter_clone = Arc::clone(&filter);
 
         let worker = tokio::spawn(async move {
             let _watcher_guard = watcher;
             let mut nas_rx = nas_rx_opt;
+            let mut reconnect_pending = false;
             let mut recovery_attempt = 0u32;
 
             loop {
@@ -451,8 +477,6 @@ impl SyncEngine {
                                                 task_id: task_clone.id,
                                                 online: false,
                                             });
-                                            let _ = recovery.wait_backoff(recovery_attempt).await;
-                                            recovery_attempt = recovery_attempt.saturating_add(1);
                                         }
                                     } else {
                                         recovery_attempt = 0;
@@ -486,7 +510,7 @@ impl SyncEngine {
                                         &cf_hook,
                                         &task_clone,
                                         &client,
-                                        &filter,
+                                        &filter_clone,
                                         &echo,
                                         ev,
                                     ).await {
@@ -494,15 +518,122 @@ impl SyncEngine {
                                     }
                                 }
                             }
-                            Some(EventWsIncoming::Closed(_)) | Some(EventWsIncoming::Disconnected(_)) | None => {
+                            Some(EventWsIncoming::Closed(reason)) => {
+                                tracing::warn!(
+                                    task_id = task_clone.id,
+                                    reason = ?reason,
+                                    "NAS EventWs closed; keeping local watcher active and scheduling reconnect"
+                                );
                                 nas_rx = None;
+                                reconnect_pending = true;
                                 status.emit(EngineEvent::NetworkStateChanged {
                                     task_id: task_clone.id,
                                     online: false,
                                 });
                                 status.set_task_status(task_clone.id, TaskStatus::Init).await;
-                                let _ = recovery.wait_backoff(recovery_attempt).await;
+                            }
+                            Some(EventWsIncoming::Disconnected(reason)) => {
+                                tracing::warn!(
+                                    task_id = task_clone.id,
+                                    reason = %reason,
+                                    "NAS EventWs disconnected; keeping local watcher active and scheduling reconnect"
+                                );
+                                nas_rx = None;
+                                reconnect_pending = true;
+                                status.emit(EngineEvent::NetworkStateChanged {
+                                    task_id: task_clone.id,
+                                    online: false,
+                                });
+                                status.set_task_status(task_clone.id, TaskStatus::Init).await;
+                            }
+                            None => {
+                                tracing::warn!(
+                                    task_id = task_clone.id,
+                                    "NAS EventWs channel ended; keeping local watcher active and scheduling reconnect"
+                                );
+                                nas_rx = None;
+                                reconnect_pending = true;
+                                status.emit(EngineEvent::NetworkStateChanged {
+                                    task_id: task_clone.id,
+                                    online: false,
+                                });
+                                status.set_task_status(task_clone.id, TaskStatus::Init).await;
+                            }
+                        }
+                    }
+                    _ = async {
+                        if reconnect_pending {
+                            let _ = recovery.wait_backoff(recovery_attempt).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        if !task_state.is_running(task_clone.id).await {
+                            recovery_attempt = recovery_attempt.saturating_add(1);
+                            continue;
+                        }
+                        let Some(rt) = rt_weak.upgrade() else {
+                            break;
+                        };
+                        match store.get_nas_account_by_id(task_clone.nas_acc_id) {
+                            Ok(Some(acc)) => {
+                                match connect_task_transport_with(
+                                    &store,
+                                    &config,
+                                    &bandwidth,
+                                    &task_clone,
+                                    &acc,
+                                    &filter_clone,
+                                )
+                                .await
+                                {
+                                    Ok((new_sc, new_ws, new_rx)) => {
+                                        let old_ws = {
+                                            let mut g = rt.lock().await;
+                                            g.sync_client = Some(new_sc);
+                                            g.event_ws.replace(Arc::clone(&new_ws))
+                                        };
+                                        if let Some(ws) = old_ws {
+                                            tokio::spawn(async move {
+                                                ws.shutdown().await;
+                                            });
+                                        }
+                                        nas_rx = Some(new_rx);
+                                        reconnect_pending = false;
+                                        recovery_attempt = 0;
+                                        status.emit(EngineEvent::NetworkStateChanged {
+                                            task_id: task_clone.id,
+                                            online: true,
+                                        });
+                                        status
+                                            .set_task_status(task_clone.id, TaskStatus::Completed)
+                                            .await;
+                                        tracing::info!(
+                                            task_id = task_clone.id,
+                                            "NAS EventWs reconnected"
+                                        );
+                                    }
+                                    Err(e) => {
+                                        recovery_attempt = recovery_attempt.saturating_add(1);
+                                        tracing::warn!(
+                                            task_id = task_clone.id,
+                                            attempt = recovery_attempt,
+                                            error = %e,
+                                            "NAS EventWs reconnect failed; keeping local watcher active"
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                reconnect_pending = false;
+                            }
+                            Err(e) => {
                                 recovery_attempt = recovery_attempt.saturating_add(1);
+                                tracing::warn!(
+                                    task_id = task_clone.id,
+                                    error = %e,
+                                    "failed to load NAS account for EventWs reconnect"
+                                );
                             }
                         }
                     }
@@ -524,118 +655,15 @@ impl SyncEngine {
         Arc<EventWsClient>,
         tokio::sync::mpsc::UnboundedReceiver<EventWsIncoming>,
     )> {
-        let session_id = if acc.si.is_empty() {
-            Uuid::new_v4().to_string()
-        } else {
-            acc.si.clone()
-        };
-        let conn_id = fnsync_proto::event_ws::random_gensign_nonce().to_string();
-
-        let store_use_tls = self
-            .store
-            .get_setting("use_tls")
-            .ok()
-            .flatten()
-            .map(|v| v != "0")
-            .unwrap_or(self.config.use_tls);
-        let use_tls = if task.address.trim().ends_with(":5666") {
-            false
-        } else {
-            store_use_tls
-        };
-        let danger_accept_invalid_certs = self
-            .store
-            .get_setting("danger_accept_invalid_certs")
-            .ok()
-            .flatten()
-            .map(|v| v != "0")
-            .unwrap_or(self.config.danger_accept_invalid_certs);
-
-        let mut ev_cfg = EventWsConfig::new(
-            &task.address,
-            use_tls,
-            &session_id,
-            &conn_id,
-        );
-        ev_cfg.danger_accept_invalid_certs = danger_accept_invalid_certs;
-        ev_cfg.client_version = self.config.client_version.clone();
-
-        tracing::info!(
-            task_id = task.id,
-            address = %task.address,
-            use_tls,
-            danger_accept_invalid_certs,
-            nas_path = %task.nas_path,
-            "connecting task EventWsClient"
-        );
-        let (event_ws, nas_rx) = EventWsClient::connect(ev_cfg).await?;
-        let hs = event_ws.handshake().clone();
-        tracing::info!(
-            task_id = task.id,
-            nas_id = %hs.nas_id,
-            server_version = ?hs.server_version,
-            is_protobuf = hs.is_protobuf,
-            "EventWsClient handshake complete"
-        );
-        let ops_hash = compute_ops_hash_normalized(&task.nas_path);
-
-        let watch_resp = event_ws
-            .add_watch(CtlAddWatch {
-                ops_hash,
-                path: normalize_slashes(&task.nas_path),
-                filter_rule: Some(filter.rule().to_proto(false)),
-                uid: acc.uid,
-                sync_direction: SyncDirection::from_sync_mode(task.mode) as i32,
-                token: acc.token.clone(),
-            })
-            .await?;
-        if let Some(err_variant) = watch_resp.resp {
-            use fnsync_proto::pb::watch_resp::Resp;
-            return Err(match err_variant {
-                Resp::PemDenied(_) | Resp::NoAcl(_) => {
-                    CoreError::PermissionDenied("AddWatch permission denied".into())
-                }
-                Resp::NoAclSupport(_) => {
-                    CoreError::VersionMismatch("NAS volume lacks ACL support".into())
-                }
-                Resp::PathNotExists(_) => {
-                    CoreError::NotFound(format!("NAS watch root missing: {}", task.nas_path))
-                }
-                Resp::Error(msg) => {
-                    if msg.to_ascii_lowercase().contains("invalid uid or token") {
-                        CoreError::AuthExpired(msg)
-                    } else {
-                        CoreError::SyncHttp { status: 0, message: msg }
-                    }
-                }
-            });
-        }
-        tracing::info!(task_id = task.id, ops_hash, "CtlAddWatch succeeded");
-
-        let shared_session = SharedSyncSession::new(
-            event_ws.aead_ctx(),
-            &acc.token,
-            hs.server_settings,
-            hs.server_version,
-        );
-        let sync_client = SyncClient::new(
-            SyncClientConfig {
-                address: task.address.clone(),
-                tls: use_tls,
-                danger_accept_invalid_certs,
-                watch_root: normalize_slashes(&task.nas_path),
-                conn_id,
-                ops_hash,
-                uid: acc.uid as u32,
-                sync_mode: task.mode,
-                session_id: Some(session_id),
-                request_timeout: Duration::from_secs(60),
-            },
-            shared_session,
-            self.bandwidth.clone(),
-        )?;
-
-        Ok((sync_client, Arc::new(event_ws), nas_rx))
+        connect_task_transport_with(
+            &self.store,
+            &self.config,
+            &self.bandwidth,
+            task,
+            acc,
+            filter,
+        )
+        .await
     }
 
     async fn set_task_error_from(
@@ -667,7 +695,9 @@ impl SyncEngine {
 
     /// Pauses a running task (`pause_task`).
     pub async fn pause_task(&self, task_id: i64) -> CoreResult<()> {
-        self.stop_runtime(task_id).await;
+        let lock = self.task_lock(task_id).await;
+        let _guard = lock.lock().await;
+        self.stop_runtime_locked(task_id).await;
         self.task_state
             .set_state(task_id, TaskRunState::Paused)
             .await;
@@ -680,19 +710,23 @@ impl SyncEngine {
 
     /// Resumes a paused task (`resume_task`).
     pub async fn resume_task(&self, task_id: i64) -> CoreResult<()> {
-        self.start_task(task_id).await
+        let lock = self.task_lock(task_id).await;
+        let _guard = lock.lock().await;
+        self.start_task_locked(task_id).await
     }
 
     /// Four-phase hot restart (`reload_task`, `04` §6.1).
     pub async fn reload_task(&self, task_id: i64) -> CoreResult<()> {
-        self.stop_runtime(task_id).await;
+        let lock = self.task_lock(task_id).await;
+        let _guard = lock.lock().await;
+        self.stop_runtime_locked(task_id).await;
         self.status.clear_task(task_id).await;
         let task = self
             .store
             .get_task(task_id)?
             .ok_or_else(|| CoreError::NotFound(format!("task {task_id}")))?;
         if task.status != TaskStatus::Paused.as_i32() {
-            self.start_task(task_id).await?;
+            self.start_task_locked(task_id).await?;
         }
         Ok(())
     }
@@ -705,8 +739,10 @@ impl SyncEngine {
 
     /// Deletes a task, disconnects Cloud Files sync root if enabled, and removes persisted data (`delete_task`).
     pub async fn delete_task(&self, task_id: i64) -> CoreResult<()> {
+        let lock = self.task_lock(task_id).await;
+        let _guard = lock.lock().await;
         let task = self.store.get_task(task_id)?;
-        self.stop_runtime(task_id).await;
+        self.stop_runtime_locked(task_id).await;
         self.task_state.remove(task_id).await;
         self.status.remove_task_status(task_id).await;
 
@@ -722,7 +758,9 @@ impl SyncEngine {
 
     /// Clears task index/base_versions data when switching sync mode (`clear_all_data_by_task_id`).
     pub async fn clear_task_data(&self, task_id: i64) -> CoreResult<()> {
-        self.stop_runtime(task_id).await;
+        let lock = self.task_lock(task_id).await;
+        let _guard = lock.lock().await;
+        self.stop_runtime_locked(task_id).await;
         self.store.clear_task_sync_data(task_id)?;
         self.status.clear_task(task_id).await;
         Ok(())
@@ -830,13 +868,15 @@ impl SyncEngine {
     pub async fn shutdown(&self) -> CoreResult<()> {
         let ids: Vec<i64> = self.runtimes.read().await.keys().copied().collect();
         for id in ids {
-            self.stop_runtime(id).await;
+            let lock = self.task_lock(id).await;
+            let _guard = lock.lock().await;
+            self.stop_runtime_locked(id).await;
         }
         self.store.checkpoint_wal()?;
         Ok(())
     }
 
-    async fn stop_runtime(&self, task_id: i64) {
+    async fn stop_runtime_locked(&self, task_id: i64) {
         if let Some(rt_arc) = self.runtimes.write().await.remove(&task_id) {
             let mut rt = rt_arc.lock().await;
             let _ = rt.shutdown_tx.send(true);
@@ -945,7 +985,7 @@ impl SyncEngine {
                 modify_missing_as_create,
             );
 
-            execute_three_way_action(
+            if let Err(e) = execute_three_way_action(
                 &self.store,
                 &self.dispatcher,
                 &self.status,
@@ -959,7 +999,18 @@ impl SyncEngine {
                 base.as_ref(),
                 action,
             )
-            .await?;
+            .await
+            {
+                if e.is_auth_expired() || matches!(e, CoreError::PermissionDenied(_)) {
+                    return Err(e);
+                }
+                tracing::warn!(
+                    task_id = task.id,
+                    rel_path = %rel,
+                    error = %e,
+                    "reconcile item failed; continuing"
+                );
+            }
         }
         Ok(())
     }
@@ -1042,7 +1093,10 @@ impl SyncEngine {
                     .cf_hook
                     .update_transfer_progress(local_path, outcome.bytes_written, outcome.bytes_written)
                     .await;
-                let _ = self.cf_hook.mark_in_sync(local_path).await;
+                self.suppress_runtime_echo(task_id, &rel_path).await;
+                if let Err(e) = self.cf_hook.mark_in_sync(local_path).await {
+                    tracing::warn!(task_id, rel_path = %rel_path, error = %e, "mark_in_sync after hydrate non-fatal");
+                }
                 if let Some(node) = self.store.get_node_by_rel_path(task_id, &rel_path)? {
                     self.store.update_node_cf_state(
                         task_id,
@@ -1265,6 +1319,7 @@ impl SyncEngine {
                 MenuCommand::Download => {
                     if let Ok(client) = self.require_sync_client(task.id).await {
                         let remote_path = join_remote_path(&task.nas_path, &rel_path);
+                        self.suppress_runtime_echo(task.id, &rel_path).await;
                         let _ = download_to_file(
                             &client,
                             &remote_path,
@@ -1273,7 +1328,10 @@ impl SyncEngine {
                             None,
                         )
                         .await?;
-                        let _ = self.cf_hook.mark_in_sync(path).await;
+                        self.suppress_runtime_echo(task.id, &rel_path).await;
+                        if let Err(e) = self.cf_hook.mark_in_sync(path).await {
+                            tracing::warn!(task_id = task.id, rel_path = %rel_path, error = %e, "mark_in_sync after menu download non-fatal");
+                        }
                         if let Some(node) = self.store.get_node_by_rel_path(task.id, &rel_path)? {
                             self.store.update_node_cf_state(
                                 task.id,
@@ -1343,6 +1401,14 @@ impl SyncEngine {
         Ok(())
     }
 
+    async fn suppress_runtime_echo(&self, task_id: i64, rel_path: &str) {
+        if let Some(rt_arc) = self.runtimes.read().await.get(&task_id).cloned() {
+            if let Some(echo) = rt_arc.lock().await.echo.as_ref() {
+                echo.suppress(rel_path);
+            }
+        }
+    }
+
     async fn require_sync_client(&self, task_id: i64) -> CoreResult<SyncClient> {
         let rt_arc = self
             .runtimes
@@ -1362,6 +1428,128 @@ impl SyncEngine {
 // Internal batch & reconciliation helpers
 // ---------------------------------------------------------------------------
 
+async fn connect_task_transport_with(
+    store: &Store,
+    config: &SyncEngineConfig,
+    bandwidth: &BandwidthControl,
+    task: &Task,
+    acc: &fnsync_proto::models::NasAccount,
+    filter: &FilterEngine,
+) -> CoreResult<(
+    SyncClient,
+    Arc<EventWsClient>,
+    tokio::sync::mpsc::UnboundedReceiver<EventWsIncoming>,
+)> {
+    let session_id = if acc.si.is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        acc.si.clone()
+    };
+    let conn_id = fnsync_proto::event_ws::random_gensign_nonce().to_string();
+
+    let store_use_tls = store
+        .get_setting("use_tls")
+        .ok()
+        .flatten()
+        .map(|v| v != "0")
+        .unwrap_or(config.use_tls);
+    let use_tls = if task.address.trim().ends_with(":5666") {
+        false
+    } else {
+        store_use_tls
+    };
+    let danger_accept_invalid_certs = store
+        .get_setting("danger_accept_invalid_certs")
+        .ok()
+        .flatten()
+        .map(|v| v != "0")
+        .unwrap_or(config.danger_accept_invalid_certs);
+
+    let mut ev_cfg = EventWsConfig::new(&task.address, use_tls, &session_id, &conn_id);
+    ev_cfg.danger_accept_invalid_certs = danger_accept_invalid_certs;
+    ev_cfg.client_version = config.client_version.clone();
+
+    tracing::info!(
+        task_id = task.id,
+        address = %task.address,
+        use_tls,
+        danger_accept_invalid_certs,
+        nas_path = %task.nas_path,
+        "connecting task EventWsClient"
+    );
+    let (event_ws, nas_rx) = EventWsClient::connect(ev_cfg).await?;
+    let hs = event_ws.handshake().clone();
+    tracing::info!(
+        task_id = task.id,
+        nas_id = %hs.nas_id,
+        server_version = ?hs.server_version,
+        is_protobuf = hs.is_protobuf,
+        "EventWsClient handshake complete"
+    );
+    let ops_hash = compute_ops_hash_normalized(&task.nas_path);
+
+    let watch_resp = event_ws
+        .add_watch(CtlAddWatch {
+            ops_hash,
+            path: normalize_slashes(&task.nas_path),
+            filter_rule: Some(filter.rule().to_proto(false)),
+            uid: acc.uid,
+            sync_direction: SyncDirection::from_sync_mode(task.mode) as i32,
+            token: acc.token.clone(),
+        })
+        .await?;
+    if let Some(err_variant) = watch_resp.resp {
+        use fnsync_proto::pb::watch_resp::Resp;
+        return Err(match err_variant {
+            Resp::PemDenied(_) | Resp::NoAcl(_) => {
+                CoreError::PermissionDenied("AddWatch permission denied".into())
+            }
+            Resp::NoAclSupport(_) => {
+                CoreError::VersionMismatch("NAS volume lacks ACL support".into())
+            }
+            Resp::PathNotExists(_) => {
+                CoreError::NotFound(format!("NAS watch root missing: {}", task.nas_path))
+            }
+            Resp::Error(msg) => {
+                if msg.to_ascii_lowercase().contains("invalid uid or token") {
+                    CoreError::AuthExpired(msg)
+                } else {
+                    CoreError::SyncHttp {
+                        status: 0,
+                        message: msg,
+                    }
+                }
+            }
+        });
+    }
+    tracing::info!(task_id = task.id, ops_hash, "CtlAddWatch succeeded");
+
+    let shared_session = SharedSyncSession::new(
+        event_ws.aead_ctx(),
+        &acc.token,
+        hs.server_settings,
+        hs.server_version,
+    );
+    let sync_client = SyncClient::new(
+        SyncClientConfig {
+            address: task.address.clone(),
+            tls: use_tls,
+            danger_accept_invalid_certs,
+            watch_root: normalize_slashes(&task.nas_path),
+            conn_id,
+            ops_hash,
+            uid: acc.uid as u32,
+            sync_mode: task.mode,
+            session_id: Some(session_id),
+            request_timeout: Duration::from_secs(60),
+        },
+        shared_session,
+        bandwidth.clone(),
+    )?;
+
+    Ok((sync_client, Arc::new(event_ws), nas_rx))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_local_batch(
     store: &Store,
@@ -1373,135 +1561,202 @@ async fn handle_local_batch(
     echo: &EchoSuppressor,
     events: Vec<LocalFsEvent>,
 ) -> CoreResult<()> {
+    tracing::info!(
+        task_id = task.id,
+        count = events.len(),
+        "processing local fs event batch"
+    );
     let pc_root = PathBuf::from(&task.pc_path);
+    let mut deferred_err: Option<CoreError> = None;
 
     for ev in events {
-        match ev {
-            LocalFsEvent::Create { rel_path, is_dir }
-                if matches!(task.mode, SyncMode::Bisynchronous | SyncMode::UploadOnly) =>
-            {
-                let full_path = pc_root.join(rel_path.replace('/', "\\"));
-                if is_dir || is_dir_hint(&full_path) {
-                    ensure_remote_dir_chain(client, &rel_path).await?;
-                    if task.open_cloud != 0 && !cf_hook.is_isolated() {
-                        if let Err(e) = cf_hook.mark_in_sync(&full_path).await {
-                            tracing::debug!(task_id = task.id, error = %e, "mark_in_sync after dir create non-fatal");
-                        }
-                    }
-                    continue;
-                }
-                if !full_path.is_file() {
-                    continue;
-                }
-                let local_meta = read_local_meta(&full_path, cf_hook).await?;
-                if local_meta.is_dehydrated_placeholder {
-                    continue;
-                }
-                let base = store.get_base_version(&task.pc_path, &task.nas_path, &rel_path)?;
-                execute_upload(
-                    store,
-                    dispatcher,
-                    status,
-                    cf_hook,
-                    task,
-                    client,
-                    echo,
-                    &rel_path,
-                    &full_path,
-                    &local_meta,
-                    base.as_ref(),
-                )
-                .await?;
+        let rel = event_rel_path(&ev).to_string();
+        if let Err(e) = handle_local_event(
+            store,
+            dispatcher,
+            status,
+            cf_hook,
+            task,
+            client,
+            echo,
+            &pc_root,
+            ev,
+        )
+        .await
+        {
+            tracing::warn!(
+                task_id = task.id,
+                rel_path = %rel,
+                error = %e,
+                "local fs event failed; continuing"
+            );
+            if e.is_transient() || e.is_auth_expired() {
+                deferred_err = Some(e);
             }
-            LocalFsEvent::Modify { rel_path }
-                if matches!(task.mode, SyncMode::Bisynchronous | SyncMode::UploadOnly) =>
-            {
-                let full_path = pc_root.join(rel_path.replace('/', "\\"));
-                if is_dir_hint(&full_path) {
-                    ensure_remote_dir_chain(client, &rel_path).await?;
-                    if task.open_cloud != 0 && !cf_hook.is_isolated() {
-                        if let Err(e) = cf_hook.mark_in_sync(&full_path).await {
-                            tracing::debug!(task_id = task.id, error = %e, "mark_in_sync after dir modify non-fatal");
-                        }
-                    }
-                    continue;
-                }
-                if !full_path.is_file() {
-                    continue;
-                }
-                let local_meta = read_local_meta(&full_path, cf_hook).await?;
-                if local_meta.is_dehydrated_placeholder {
-                    continue;
-                }
-                let base = store.get_base_version(&task.pc_path, &task.nas_path, &rel_path)?;
-                execute_upload(
-                    store,
-                    dispatcher,
-                    status,
-                    cf_hook,
-                    task,
-                    client,
-                    echo,
-                    &rel_path,
-                    &full_path,
-                    &local_meta,
-                    base.as_ref(),
-                )
-                .await?;
-            }
-            LocalFsEvent::Remove { rel_path } => {
-                if task.mode == SyncMode::Bisynchronous {
-                    let Some((_pg, _perm)) =
-                        dispatcher.dispatch_permit(task.id, &rel_path, false).await?
-                    else {
-                        continue;
-                    };
-                    let base = store.get_base_version(&task.pc_path, &task.nas_path, &rel_path)?;
-                    let size = base.as_ref().and_then(|b| b.local_size).unwrap_or(0) as u64;
-                    let ver = base.as_ref().map(|b| b.server_version);
-                    let remote_path = join_remote_path(&task.nas_path, &rel_path);
-                    let _ = delete_remote(client, &remote_path, size, ver).await?;
-                    store.delete_base_version(&task.pc_path, &task.nas_path, &rel_path)?;
-                }
-            }
-            LocalFsEvent::Rename {
-                src_rel_path,
-                dst_rel_path,
-                ..
-            } => {
-                if matches!(task.mode, SyncMode::Bisynchronous | SyncMode::UploadOnly) {
-                    let Some((_pg, _perm)) =
-                        dispatcher.dispatch_permit(task.id, &dst_rel_path, false).await?
-                    else {
-                        continue;
-                    };
-                    let base = store.get_base_version(&task.pc_path, &task.nas_path, &src_rel_path)?;
-                    let dst_full = pc_root.join(dst_rel_path.replace('/', "\\"));
-                    let src_full = pc_root.join(src_rel_path.replace('/', "\\"));
-                    let src_remote = join_remote_path(&task.nas_path, &src_rel_path);
-                    let dst_remote = join_remote_path(&task.nas_path, &dst_rel_path);
-                    if rename_remote(
-                        client,
-                        &src_remote,
-                        &dst_remote,
-                        base.as_ref().map(|b| b.server_version),
-                    )
-                    .await
-                    .is_ok()
-                    {
-                        store.rename_base_version_prefix(
-                            &task.pc_path,
-                            &task.nas_path,
-                            &src_rel_path,
-                            &dst_rel_path,
-                            &src_full.to_string_lossy(),
-                            &dst_full.to_string_lossy(),
-                        )?;
-                    }
-                }
-            }
-            _ => {}
         }
+    }
+
+    if let Some(err) = deferred_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn event_rel_path(ev: &LocalFsEvent) -> &str {
+    match ev {
+        LocalFsEvent::Create { rel_path, .. }
+        | LocalFsEvent::Modify { rel_path }
+        | LocalFsEvent::Remove { rel_path } => rel_path,
+        LocalFsEvent::Rename { dst_rel_path, .. } => dst_rel_path,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_local_event(
+    store: &Store,
+    dispatcher: &TaskDispatcher,
+    status: &StatusTracker,
+    cf_hook: &Arc<dyn CloudFilesHook>,
+    task: &Task,
+    client: &SyncClient,
+    echo: &EchoSuppressor,
+    pc_root: &Path,
+    ev: LocalFsEvent,
+) -> CoreResult<()> {
+    match ev {
+        LocalFsEvent::Create { rel_path, is_dir }
+            if matches!(task.mode, SyncMode::Bisynchronous | SyncMode::UploadOnly) =>
+        {
+            let full_path = pc_root.join(rel_path.replace('/', "\\"));
+            if is_dir || is_dir_hint(&full_path) {
+                ensure_remote_dir_chain(client, &rel_path).await?;
+                if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                    echo.suppress(&rel_path);
+                    if let Err(e) = cf_hook.mark_in_sync(&full_path).await {
+                        tracing::warn!(task_id = task.id, rel_path = %rel_path, error = %e, "mark_in_sync after dir create non-fatal");
+                    }
+                }
+                return Ok(());
+            }
+            if !full_path.is_file() {
+                return Ok(());
+            }
+            let local_meta = read_local_meta(&full_path, cf_hook).await?;
+            if local_meta.is_dehydrated_placeholder {
+                return Ok(());
+            }
+            let base = store.get_base_version(&task.pc_path, &task.nas_path, &rel_path)?;
+            execute_upload(
+                store,
+                dispatcher,
+                status,
+                cf_hook,
+                task,
+                client,
+                echo,
+                &rel_path,
+                &full_path,
+                &local_meta,
+                base.as_ref(),
+            )
+            .await?;
+        }
+        LocalFsEvent::Modify { rel_path }
+            if matches!(task.mode, SyncMode::Bisynchronous | SyncMode::UploadOnly) =>
+        {
+            let full_path = pc_root.join(rel_path.replace('/', "\\"));
+            if is_dir_hint(&full_path) {
+                ensure_remote_dir_chain(client, &rel_path).await?;
+                if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                    echo.suppress(&rel_path);
+                    if let Err(e) = cf_hook.mark_in_sync(&full_path).await {
+                        tracing::warn!(task_id = task.id, rel_path = %rel_path, error = %e, "mark_in_sync after dir modify non-fatal");
+                    }
+                }
+                return Ok(());
+            }
+            if !full_path.is_file() {
+                return Ok(());
+            }
+            let local_meta = read_local_meta(&full_path, cf_hook).await?;
+            if local_meta.is_dehydrated_placeholder {
+                return Ok(());
+            }
+            let base = store.get_base_version(&task.pc_path, &task.nas_path, &rel_path)?;
+            if let Some(ref b) = base {
+                if b.local_size == Some(local_meta.size as i64)
+                    && b.local_mtime == Some(local_meta.mtime_secs as i64)
+                {
+                    if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                        ensure_local_in_sync(cf_hook, echo, task.id, &rel_path, &full_path).await?;
+                    }
+                    return Ok(());
+                }
+            }
+            execute_upload(
+                store,
+                dispatcher,
+                status,
+                cf_hook,
+                task,
+                client,
+                echo,
+                &rel_path,
+                &full_path,
+                &local_meta,
+                base.as_ref(),
+            )
+            .await?;
+        }
+        LocalFsEvent::Remove { rel_path } => {
+            if task.mode == SyncMode::Bisynchronous {
+                let Some((_pg, _perm)) =
+                    dispatcher.dispatch_permit(task.id, &rel_path, false).await?
+                else {
+                    return Ok(());
+                };
+                let base = store.get_base_version(&task.pc_path, &task.nas_path, &rel_path)?;
+                let size = base.as_ref().and_then(|b| b.local_size).unwrap_or(0) as u64;
+                let ver = base.as_ref().map(|b| b.server_version);
+                let remote_path = join_remote_path(&task.nas_path, &rel_path);
+                let _ = delete_remote(client, &remote_path, size, ver).await?;
+                store.delete_base_version(&task.pc_path, &task.nas_path, &rel_path)?;
+            }
+        }
+        LocalFsEvent::Rename {
+            src_rel_path,
+            dst_rel_path,
+            ..
+        } => {
+            if matches!(task.mode, SyncMode::Bisynchronous | SyncMode::UploadOnly) {
+                let Some((_pg, _perm)) =
+                    dispatcher.dispatch_permit(task.id, &dst_rel_path, false).await?
+                else {
+                    return Ok(());
+                };
+                let base = store.get_base_version(&task.pc_path, &task.nas_path, &src_rel_path)?;
+                let dst_full = pc_root.join(dst_rel_path.replace('/', "\\"));
+                let src_full = pc_root.join(src_rel_path.replace('/', "\\"));
+                let src_remote = join_remote_path(&task.nas_path, &src_rel_path);
+                let dst_remote = join_remote_path(&task.nas_path, &dst_rel_path);
+                rename_remote(
+                    client,
+                    &src_remote,
+                    &dst_remote,
+                    base.as_ref().map(|b| b.server_version),
+                )
+                .await?;
+                store.rename_base_version_prefix(
+                    &task.pc_path,
+                    &task.nas_path,
+                    &src_rel_path,
+                    &dst_rel_path,
+                    &src_full.to_string_lossy(),
+                    &dst_full.to_string_lossy(),
+                )?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -1615,6 +1870,7 @@ async fn handle_nas_event_batch(
                     if let Some(ph) = cf_hook.get_placeholder_state(&local_path).await? {
                         if ph.is_placeholder && !ph.hydrated && ph.pin_state != CfPinState::Pinned {
                             if let Some(node) = store.get_node_by_rel_path(task.id, &rel)? {
+                                echo.suppress(&rel);
                                 cf_hook
                                     .update_placeholder(PlaceholderUpdateRequest {
                                         task_id: task.id,
@@ -1700,6 +1956,31 @@ async fn handle_nas_event_batch(
     Ok(())
 }
 
+async fn ensure_local_in_sync(
+    cf_hook: &Arc<dyn CloudFilesHook>,
+    echo: &EchoSuppressor,
+    task_id: i64,
+    rel_path: &str,
+    local_path: &Path,
+) -> CoreResult<()> {
+    let needs_in_sync = match cf_hook.get_placeholder_state(local_path).await? {
+        Some(state) => state.in_sync_state != CfInSyncState::InSync,
+        None => true,
+    };
+    if needs_in_sync {
+        echo.suppress(rel_path);
+        if let Err(e) = cf_hook.mark_in_sync(local_path).await {
+            tracing::warn!(
+                task_id,
+                rel_path = %rel_path,
+                error = %e,
+                "mark_in_sync non-fatal"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_three_way_action(
     store: &Store,
@@ -1719,7 +2000,30 @@ async fn execute_three_way_action(
     let local_path = pc_root.join(rel_path.replace('/', "\\"));
 
     match action {
-        ThreeWayAction::Noop => Ok(()),
+        ThreeWayAction::Noop => {
+            if task.open_cloud != 0 && !cf_hook.is_isolated() && local_meta.is_some() {
+                ensure_local_in_sync(cf_hook, echo, task.id, rel_path, &local_path).await?;
+            }
+            if base.is_none() {
+                if let (Some(lm), Some(rm)) = (local_meta, remote_meta) {
+                    if !lm.is_dir && !rm.is_dir && lm.size == rm.size {
+                        let bv = BaseVersionRecord {
+                            local_root: task.pc_path.clone(),
+                            remote_root: task.nas_path.clone(),
+                            local_path: local_path.to_string_lossy().into_owned(),
+                            remote_path: rel_path.to_string(),
+                            server_version: rm.version.unwrap_or(1),
+                            content_version: 1,
+                            local_size: Some(lm.size as i64),
+                            local_mtime: Some(lm.mtime_secs as i64),
+                            updated_at: now_secs(),
+                        };
+                        store.upsert_base_version(&bv)?;
+                    }
+                }
+            }
+            Ok(())
+        }
         ThreeWayAction::EnsureDir => {
             if local_meta.is_none() {
                 echo.suppress(rel_path);
@@ -1741,6 +2045,8 @@ async fn execute_three_way_action(
                         })
                         .await?;
                 }
+            } else if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                ensure_local_in_sync(cf_hook, echo, task.id, rel_path, &local_path).await?;
             }
             if remote_meta.is_none() && task.mode != SyncMode::DownloadOnly {
                 ensure_remote_dir_chain(client, rel_path).await?;
@@ -1859,15 +2165,22 @@ async fn execute_upload(
     .await;
 
     match outcome {
-        Ok(UploadOutcome::Uploaded { server_version, .. }) => {
-            let ver = server_version.unwrap_or_else(|| base.map(|b| b.server_version + 1).unwrap_or(1));
+        Ok(UploadOutcome::Uploaded {
+            server_version,
+            content_version,
+            ..
+        }) => {
+            let ver = server_version
+                .unwrap_or_else(|| base.map(|b| b.server_version + 1).unwrap_or(1));
+            let cv = content_version
+                .unwrap_or_else(|| base.map(|b| b.content_version + 1).unwrap_or(1));
             let bv = BaseVersionRecord {
                 local_root: task.pc_path.clone(),
                 remote_root: task.nas_path.clone(),
                 local_path: local_path.to_string_lossy().into_owned(),
                 remote_path: rel_path.to_string(),
                 server_version: ver,
-                content_version: base.map(|b| b.content_version + 1).unwrap_or(1),
+                content_version: cv,
                 local_size: Some(local_meta.size as i64),
                 local_mtime: Some(local_meta.mtime_secs as i64),
                 updated_at: now_secs(),
@@ -1890,17 +2203,37 @@ async fn execute_upload(
                 }),
             )?;
             if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                echo.suppress(rel_path);
                 if let Err(e) = cf_hook.mark_in_sync(local_path).await {
-                    tracing::debug!(task_id = task.id, error = %e, "mark_in_sync after upload non-fatal");
+                    tracing::warn!(task_id = task.id, error = %e, "mark_in_sync after upload non-fatal");
                 }
             }
             status.complete_item(task.id, local_meta.size, true).await;
             Ok(())
         }
-        Ok(UploadOutcome::NoChange { .. }) => {
+        Ok(UploadOutcome::NoChange {
+            server_version,
+            content_version,
+        }) => {
+            if let Some(ver) = server_version.or_else(|| base.map(|b| b.server_version)) {
+                let bv = BaseVersionRecord {
+                    local_root: task.pc_path.clone(),
+                    remote_root: task.nas_path.clone(),
+                    local_path: local_path.to_string_lossy().into_owned(),
+                    remote_path: rel_path.to_string(),
+                    server_version: ver,
+                    content_version: content_version
+                        .unwrap_or_else(|| base.map(|b| b.content_version).unwrap_or(1)),
+                    local_size: Some(local_meta.size as i64),
+                    local_mtime: Some(local_meta.mtime_secs as i64),
+                    updated_at: now_secs(),
+                };
+                store.upsert_base_version(&bv)?;
+            }
             if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                echo.suppress(rel_path);
                 if let Err(e) = cf_hook.mark_in_sync(local_path).await {
-                    tracing::debug!(task_id = task.id, error = %e, "mark_in_sync after upload non-fatal");
+                    tracing::warn!(task_id = task.id, error = %e, "mark_in_sync after upload non-fatal");
                 }
             }
             status.complete_item(task.id, local_meta.size, true).await;
@@ -1912,6 +2245,35 @@ async fn execute_upload(
             let conflict_local = PathBuf::from(&task.pc_path).join(conflict_rel.replace('/', "\\"));
             echo.suppress(&conflict_rel);
             let _ = tokio::fs::rename(local_path, &conflict_local).await;
+            status.complete_item(task.id, local_meta.size, true).await;
+            Ok(())
+        }
+        Err(CoreError::SyncHttp { status: 406, message })
+            if message.contains("checksum_eq=true") =>
+        {
+            let ver = parse_kv_i64(&message, "server_version")
+                .or_else(|| base.map(|b| b.server_version))
+                .unwrap_or(1);
+            let cv = parse_kv_i64(&message, "content_version")
+                .unwrap_or_else(|| base.map(|b| b.content_version).unwrap_or(1));
+            let bv = BaseVersionRecord {
+                local_root: task.pc_path.clone(),
+                remote_root: task.nas_path.clone(),
+                local_path: local_path.to_string_lossy().into_owned(),
+                remote_path: rel_path.to_string(),
+                server_version: ver,
+                content_version: cv,
+                local_size: Some(local_meta.size as i64),
+                local_mtime: Some(local_meta.mtime_secs as i64),
+                updated_at: now_secs(),
+            };
+            store.upsert_base_version(&bv)?;
+            if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                echo.suppress(rel_path);
+                if let Err(e) = cf_hook.mark_in_sync(local_path).await {
+                    tracing::warn!(task_id = task.id, error = %e, "mark_in_sync after 406 checksum_eq=true non-fatal");
+                }
+            }
             status.complete_item(task.id, local_meta.size, true).await;
             Ok(())
         }
@@ -1968,7 +2330,7 @@ async fn execute_download(
                 local_path: local_path.to_string_lossy().into_owned(),
                 remote_path: rel_path.to_string(),
                 server_version: outcome.server_version.unwrap_or(1),
-                content_version: 1,
+                content_version: outcome.content_version.unwrap_or(1),
                 local_size: Some(outcome.bytes_written as i64),
                 local_mtime: outcome.fmtime_secs.map(|v| v as i64),
                 updated_at: now_secs(),
@@ -1991,8 +2353,9 @@ async fn execute_download(
                 }),
             )?;
             if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                echo.suppress(rel_path);
                 if let Err(e) = cf_hook.mark_in_sync(local_path).await {
-                    tracing::debug!(task_id = task.id, error = %e, "mark_in_sync after download non-fatal");
+                    tracing::warn!(task_id = task.id, error = %e, "mark_in_sync after download non-fatal");
                 }
             }
             status.complete_item(task.id, remote_meta.size, true).await;
@@ -2198,8 +2561,170 @@ fn find_task_for_path<'a>(tasks: &'a [Task], path: &Path) -> Option<&'a Task> {
     tasks.iter().find(|t| path.starts_with(Path::new(&t.pc_path)))
 }
 
+fn parse_kv_i64(message: &str, key: &str) -> Option<i64> {
+    let prefix = format!("{key}=");
+    let idx = message.find(&prefix)?;
+    let rest = &message[idx + prefix.len()..];
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse::<i64>().ok()
+}
+
 fn is_dir_hint(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|m| m.is_dir())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fnsync_proto::event_ws::AeadCtx;
+    use fnsync_proto::models::{FilterRule as ModelFilterRule, TaskEntryCreate};
+
+    #[test]
+    fn parse_kv_i64_extracts_server_version() {
+        assert_eq!(
+            parse_kv_i64(
+                "content matches server, server_version=42, checksum_eq=true",
+                "server_version"
+            ),
+            Some(42)
+        );
+        assert_eq!(
+            parse_kv_i64("checksum_eq=true", "server_version"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_three_way_noop_marks_in_sync_and_upserts_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync_root = dir.path().join("SyncRoot");
+        std::fs::create_dir_all(&sync_root).unwrap();
+        let local_file = sync_root.join("note.txt");
+        std::fs::write(&local_file, b"hello").unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let task_id = store
+            .create_task(&TaskEntryCreate {
+                name: "Sync".into(),
+                address: "127.0.0.1:5666".into(),
+                conn_type: "ip".into(),
+                uuid: "u1".into(),
+                identifier: "id1".into(),
+                mode: SyncMode::Bisynchronous,
+                nas_path: "/vol1/1000/Sync".into(),
+                pc_path: sync_root.to_string_lossy().into_owned(),
+                status: TaskStatus::Idle.as_i32(),
+                nas_acc_id: 1,
+                is_init_sync: 0,
+                filter_rule: ModelFilterRule::default().to_db(),
+                open_cloud: true,
+            })
+            .unwrap();
+        let task = store.get_task(task_id).unwrap().unwrap();
+
+        let cf_hook: Arc<dyn CloudFilesHook> = Arc::new(NoopCloudFilesHook);
+        let dispatcher = TaskDispatcher::new(2, PathTaskState::default(), TaskStateActor::default());
+        let status = StatusTracker::new();
+        let echo = EchoSuppressor::new(Duration::from_secs(2));
+        let client = SyncClient::new(
+            SyncClientConfig {
+                address: "127.0.0.1:5666".into(),
+                tls: false,
+                danger_accept_invalid_certs: false,
+                watch_root: "/vol1/1000/Sync".into(),
+                conn_id: "c1".into(),
+                ops_hash: 1,
+                uid: 1000,
+                sync_mode: SyncMode::Bisynchronous,
+                session_id: None,
+                request_timeout: Duration::from_secs(5),
+            },
+            SharedSyncSession::new(
+                Arc::new(AeadCtx::pre_ecdh()),
+                "tok",
+                fnsync_proto::pb::ServerSettings::default_fallback(),
+                None,
+            ),
+            BandwidthControl::default(),
+        )
+        .unwrap();
+
+        let local_meta = LocalEntryMeta {
+            is_dir: false,
+            size: 5,
+            mtime_secs: 100,
+            is_dehydrated_placeholder: false,
+        };
+        let remote_meta = RemoteEntryMeta {
+            is_dir: false,
+            size: 5,
+            mtime_secs: 100,
+            version: Some(9),
+            deleted: false,
+        };
+
+        execute_three_way_action(
+            &store,
+            &dispatcher,
+            &status,
+            &cf_hook,
+            &task,
+            &client,
+            &echo,
+            "note.txt",
+            Some(&local_meta),
+            Some(&remote_meta),
+            None,
+            ThreeWayAction::Noop,
+        )
+        .await
+        .unwrap();
+
+        assert!(echo.is_suppressed("note.txt"));
+        let base = store
+            .get_base_version(&task.pc_path, &task.nas_path, "note.txt")
+            .unwrap()
+            .expect("base version should be upserted on Noop");
+        assert_eq!(base.server_version, 9);
+        assert_eq!(base.local_size, Some(5));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_operations_serialize_without_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync_root = dir.path().join("SyncRoot");
+        std::fs::create_dir_all(&sync_root).unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let task_id = store
+            .create_task(&TaskEntryCreate {
+                name: "Sync".into(),
+                address: "127.0.0.1:5666".into(),
+                conn_type: "ip".into(),
+                uuid: "u2".into(),
+                identifier: "id2".into(),
+                mode: SyncMode::Bisynchronous,
+                nas_path: "/vol1/1000/Sync".into(),
+                pc_path: sync_root.to_string_lossy().into_owned(),
+                status: TaskStatus::Idle.as_i32(),
+                nas_acc_id: 999,
+                is_init_sync: 0,
+                filter_rule: ModelFilterRule::default().to_db(),
+                open_cloud: false,
+            })
+            .unwrap();
+
+        let engine = Arc::new(SyncEngine::with_store(store));
+        engine.start_task(task_id).await.unwrap();
+        engine.reload_task(task_id).await.unwrap();
+        engine.pause_task(task_id).await.unwrap();
+        engine.resume_task(task_id).await.unwrap();
+        engine.clear_task_data(task_id).await.unwrap();
+        engine.shutdown().await.unwrap();
+    }
 }

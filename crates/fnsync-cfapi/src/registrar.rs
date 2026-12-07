@@ -156,15 +156,28 @@ impl SyncRootConfig {
     /// Resolves the icon resource path (`<exe_dir>\assets\provider.ico` when `icon_path` is `None`).
     pub fn resolved_icon_path(&self) -> PathBuf {
         if let Some(ref p) = self.icon_path {
-            return p.clone();
+            return normalize_win_separators(p);
         }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                return dir.join(PROVIDER_ICON_REL_PATH);
-            }
-        }
-        PathBuf::from(PROVIDER_ICON_REL_PATH)
+        let base = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        resolve_icon_path_from_base(base.as_deref())
     }
+}
+
+fn normalize_win_separators(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().replace('/', "\\"))
+}
+
+fn resolve_icon_path_from_base(base_dir: Option<&Path>) -> PathBuf {
+    let mut path = base_dir.map(normalize_win_separators).unwrap_or_default();
+    for segment in PROVIDER_ICON_REL_PATH
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+    {
+        path.push(segment);
+    }
+    normalize_win_separators(&path)
 }
 
 /// Owned backing buffers for [`CF_SYNC_REGISTRATION`] and [`CF_SYNC_POLICIES`].
@@ -574,4 +587,40 @@ pub fn unregister_sync_root(
 /// Verifies whether `PROVIDER_ID_STR` matches `fn_sync_provider_guid()`.
 pub fn provider_id_string() -> &'static str {
     PROVIDER_ID_STR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolved_icon_path_uses_windows_backslashes() {
+        let cfg = SyncRootConfig::new("FnSync!Task-1", "FnSync", r"C:\Sync");
+        let resolved = cfg.resolved_icon_path();
+        let text = resolved.to_string_lossy();
+        assert!(
+            !text.contains('/'),
+            "resolved icon path should not contain forward slashes: {text}"
+        );
+        assert!(
+            text.ends_with(r"\assets\provider.ico"),
+            "unexpected resolved icon path suffix: {text}"
+        );
+
+        let from_base = resolve_icon_path_from_base(Some(Path::new("C:/Program Files/FnSync")));
+        assert_eq!(
+            from_base.to_string_lossy(),
+            r"C:\Program Files\FnSync\assets\provider.ico"
+        );
+
+        let without_base = resolve_icon_path_from_base(None);
+        assert_eq!(without_base.to_string_lossy(), r"assets\provider.ico");
+
+        let mut custom = cfg;
+        custom.icon_path = Some(PathBuf::from("D:/Custom/assets/provider.ico"));
+        assert_eq!(
+            custom.resolved_icon_path().to_string_lossy(),
+            r"D:\Custom\assets\provider.ico"
+        );
+    }
 }

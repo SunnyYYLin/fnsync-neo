@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use fast_rsync::{apply as rsync_apply, diff as rsync_diff, Signature, SignatureOptions};
 use fnsync_proto::http_sync::{
-    compute_md5_hex, compute_x_checksum, normalize_slashes, rsync_signature_options, TravelType,
+    compute_md5_hex, normalize_slashes, rsync_signature_options, TravelType,
 };
 use fnsync_proto::models::{ChildExistence, FolderLayerInfo};
 use fnsync_proto::pb::{travel_node, FilterRule, TravelDirAttr};
@@ -40,6 +40,8 @@ pub enum UploadOutcome {
     Uploaded {
         /// New server version reported in `x-version`.
         server_version: Option<i64>,
+        /// Server content version reported in `x-sync-content-version`.
+        content_version: Option<i64>,
         /// Bytes transmitted over HTTP body.
         bytes_sent: u64,
         /// Whether `fast_rsync` delta mode was used.
@@ -49,6 +51,8 @@ pub enum UploadOutcome {
     NoChange {
         /// Existing server version if returned.
         server_version: Option<i64>,
+        /// Server content version if returned.
+        content_version: Option<i64>,
     },
     /// Dual-side modification conflict reported by NAS (`apply_conflict` / `conflict`).
     Conflict {
@@ -75,6 +79,8 @@ pub struct DownloadOptions {
 pub struct DownloadOutcome {
     /// Server version returned in `x-version`.
     pub server_version: Option<i64>,
+    /// Server content version returned in `x-sync-content-version`.
+    pub content_version: Option<i64>,
     /// Server modification timestamp (Unix seconds).
     pub fmtime_secs: Option<u64>,
     /// Server creation timestamp (Unix seconds).
@@ -114,28 +120,10 @@ pub async fn upload_file(
     remote_path: &str,
     opts: UploadOptions,
 ) -> CoreResult<UploadOutcome> {
-    let meta = tokio::fs::metadata(local_path).await?;
-    let file_size = meta.len();
-    let fmtime_secs = meta
-        .modified()
-        .ok()
-        .and_then(system_time_to_unix_secs)
-        .unwrap_or(0);
-    let file_ct_secs = meta
-        .created()
-        .ok()
-        .and_then(system_time_to_unix_secs)
-        .unwrap_or(fmtime_secs);
+    let (fmtime_secs, file_ct_secs, local_bytes) = read_local_file_with_retry(local_path).await?;
+    let checksum = compute_md5_hex(&local_bytes);
 
-    let mut local_bytes = Vec::with_capacity(file_size as usize);
-    tokio::fs::File::open(local_path)
-        .await?
-        .read_to_end(&mut local_bytes)
-        .await?;
-
-    let checksum = compute_x_checksum(file_size, remote_path);
-
-    let mut body = Bytes::from(local_bytes.clone());
+    let mut delta_body: Option<Bytes> = None;
     let mut used_rsync = false;
     let mut diff_md5 = None;
 
@@ -148,12 +136,17 @@ pub async fn upload_file(
                     && delta.len() < local_bytes.len()
                 {
                     diff_md5 = Some(compute_md5_hex(&delta));
-                    body = Bytes::from(delta);
+                    delta_body = Some(Bytes::from(delta));
                     used_rsync = true;
                 }
             }
         }
     }
+
+    let body = match delta_body {
+        Some(delta) => delta,
+        None => Bytes::from(local_bytes),
+    };
 
     let req = GenApplyRequest {
         remote_path: remote_path.to_string(),
@@ -188,12 +181,14 @@ pub async fn upload_file(
         if lower == "nochange" || lower.contains("no change") {
             return Ok(UploadOutcome::NoChange {
                 server_version: resp_meta.version,
+                content_version: resp_meta.content_version,
             });
         }
     }
 
     Ok(UploadOutcome::Uploaded {
         server_version: resp_meta.version,
+        content_version: resp_meta.content_version,
         bytes_sent,
         used_rsync,
     })
@@ -223,6 +218,7 @@ pub async fn download_to_file(
             apply_remote_timestamps(local_path, diff_resp.meta.fmtime)?;
             return Ok(DownloadOutcome {
                 server_version: diff_resp.meta.version,
+                content_version: diff_resp.meta.content_version,
                 fmtime_secs: diff_resp.meta.fmtime,
                 fctime_secs: diff_resp.meta.fctime,
                 bytes_written: local_bytes.len() as u64,
@@ -251,6 +247,7 @@ pub async fn download_to_file(
         }
         return Ok(DownloadOutcome {
             server_version: diff_resp.meta.version,
+            content_version: diff_resp.meta.content_version,
             fmtime_secs: diff_resp.meta.fmtime,
             fctime_secs: diff_resp.meta.fctime,
             bytes_written: written,
@@ -325,6 +322,7 @@ pub async fn download_to_file(
 
     Ok(DownloadOutcome {
         server_version: meta.version,
+        content_version: meta.content_version,
         fmtime_secs: meta.fmtime,
         fctime_secs: meta.fctime,
         bytes_written: written,
@@ -414,6 +412,7 @@ pub async fn hydrate_to_sink(
     sink.finish().await?;
     Ok(DownloadOutcome {
         server_version: meta.version,
+        content_version: meta.content_version,
         fmtime_secs: meta.fmtime,
         fctime_secs: meta.fctime,
         bytes_written: offset,
@@ -611,4 +610,69 @@ fn apply_remote_timestamps(path: &Path, fmtime_secs: Option<u64>) -> CoreResult<
 
 fn system_time_to_unix_secs(st: SystemTime) -> Option<u64> {
     st.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+fn is_transient_file_lock(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(32) | Some(33))
+        || err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+async fn try_read_file_and_meta(local_path: &Path) -> std::io::Result<(u64, u64, Vec<u8>)> {
+    let meta = tokio::fs::metadata(local_path).await?;
+    let fmtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(system_time_to_unix_secs)
+        .unwrap_or(0);
+    let file_ct_secs = meta
+        .created()
+        .ok()
+        .and_then(system_time_to_unix_secs)
+        .unwrap_or(fmtime_secs);
+    let mut local_bytes = Vec::with_capacity(meta.len() as usize);
+    tokio::fs::File::open(local_path)
+        .await?
+        .read_to_end(&mut local_bytes)
+        .await?;
+    Ok((fmtime_secs, file_ct_secs, local_bytes))
+}
+
+async fn read_local_file_with_retry(local_path: &Path) -> CoreResult<(u64, u64, Vec<u8>)> {
+    const LOCK_RETRY_BACKOFF_MS: [u64; 4] = [200, 500, 1000, 2000];
+    let mut attempt = 0usize;
+    loop {
+        match try_read_file_and_meta(local_path).await {
+            Ok(res) => return Ok(res),
+            Err(e) if is_transient_file_lock(&e) && attempt < LOCK_RETRY_BACKOFF_MS.len() => {
+                let delay_ms = LOCK_RETRY_BACKOFF_MS[attempt];
+                attempt += 1;
+                tracing::debug!(
+                    path = %local_path.display(),
+                    attempt,
+                    delay_ms,
+                    error = %e,
+                    "local file locked/in-use; retrying read"
+                );
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(e) => return Err(CoreError::Io(e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_file_lock_detection() {
+        let sharing = std::io::Error::from_raw_os_error(32);
+        assert!(is_transient_file_lock(&sharing));
+        let lock = std::io::Error::from_raw_os_error(33);
+        assert!(is_transient_file_lock(&lock));
+        let perm = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked");
+        assert!(is_transient_file_lock(&perm));
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        assert!(!is_transient_file_lock(&not_found));
+    }
 }

@@ -289,8 +289,38 @@ impl SyncEngine {
 
         // Attempt initial NAS Event WS + SyncClient connection if account exists.
         let mut nas_rx_opt = None;
-        if let Some(acc) = self.store.get_nas_account_by_id(task.nas_acc_id)? {
-            match self.connect_task_transport(&task, &acc, &filter).await {
+        if let Some(mut acc) = self.store.get_nas_account_by_id(task.nas_acc_id)? {
+            let mut refreshed_token = false;
+            let connect_res = match self.connect_task_transport(&task, &acc, &filter).await {
+                Ok(ok) => Ok(ok),
+                Err(e) if e.is_auth_expired() => {
+                    tracing::info!(
+                        task_id,
+                        nas_acc_id = acc.id,
+                        "NAS transport auth expired; refreshing account token"
+                    );
+                    match self.refresh_account_token(acc.id).await {
+                        Ok(_) => {
+                            refreshed_token = true;
+                            if let Some(updated) = self.store.get_nas_account_by_id(acc.id)? {
+                                acc = updated;
+                            }
+                            self.connect_task_transport(&task, &acc, &filter).await
+                        }
+                        Err(refresh_err) => {
+                            tracing::warn!(
+                                task_id,
+                                nas_acc_id = acc.id,
+                                "account token refresh failed: {refresh_err}"
+                            );
+                            Err(e)
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            };
+
+            match connect_res {
                 Ok((sync_client, event_ws, nas_rx)) => {
                     {
                         let mut g = rt_arc.lock().await;
@@ -302,28 +332,56 @@ impl SyncEngine {
                         .set_task_status(task_id, TaskStatus::Syncing)
                         .await;
                     let _ = self.store.update_task_status(task_id, TaskStatus::Syncing);
+                    let modify_missing_as_create = event_ws
+                        .handshake()
+                        .server_settings
+                        .modify_missing_as_create_default
+                        .unwrap_or(false);
                     // Run initial reconciliation before entering idle event loop.
-                    if let Err(e) = self
+                    let reconcile_res = match self
                         .reconcile_task_tree(
                             &task,
                             &sync_client,
                             &filter,
                             &echo,
-                            event_ws
-                                .handshake()
-                                .server_settings
-                                .modify_missing_as_create_default
-                                .unwrap_or(false),
+                            modify_missing_as_create,
                         )
                         .await
                     {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.is_auth_expired() && !refreshed_token => {
+                            tracing::info!(
+                                task_id,
+                                nas_acc_id = acc.id,
+                                "initial reconcile auth expired; refreshing account token"
+                            );
+                            match self.refresh_account_token(acc.id).await {
+                                Ok(_) => {
+                                    self.reconcile_task_tree(
+                                        &task,
+                                        &sync_client,
+                                        &filter,
+                                        &echo,
+                                        modify_missing_as_create,
+                                    )
+                                    .await
+                                }
+                                Err(refresh_err) => {
+                                    tracing::warn!(
+                                        task_id,
+                                        nas_acc_id = acc.id,
+                                        "account token refresh failed during reconcile: {refresh_err}"
+                                    );
+                                    Err(e)
+                                }
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+
+                    if let Err(e) = reconcile_res {
                         tracing::warn!(task_id, "initial reconcile error: {e}");
-                        let err_status = if e.is_auth_expired() {
-                            TaskStatus::AccountError
-                        } else {
-                            TaskStatus::Error
-                        };
-                        self.set_task_errored(task_id, err_status).await?;
+                        self.set_task_error_from(task_id, acc.id, &e).await?;
                     } else {
                         let _ = self.store.update_task_init_sync(task_id, 1);
                         self.status
@@ -334,16 +392,7 @@ impl SyncEngine {
                 }
                 Err(e) => {
                     tracing::warn!(task_id, "NAS transport connect failed: {e}");
-                    let err_status = if e.is_auth_expired() {
-                        self.status.emit(EngineEvent::AuthExpired {
-                            nas_acc_id: acc.id,
-                            reason: e.to_string(),
-                        });
-                        TaskStatus::AccountError
-                    } else {
-                        TaskStatus::Error
-                    };
-                    self.set_task_errored(task_id, err_status).await?;
+                    self.set_task_error_from(task_id, acc.id, &e).await?;
                 }
             }
         } else {
@@ -552,7 +601,13 @@ impl SyncEngine {
                 Resp::PathNotExists(_) => {
                     CoreError::NotFound(format!("NAS watch root missing: {}", task.nas_path))
                 }
-                Resp::Error(msg) => CoreError::SyncHttp { status: 0, message: msg },
+                Resp::Error(msg) => {
+                    if msg.to_ascii_lowercase().contains("invalid uid or token") {
+                        CoreError::AuthExpired(msg)
+                    } else {
+                        CoreError::SyncHttp { status: 0, message: msg }
+                    }
+                }
             });
         }
         tracing::info!(task_id = task.id, ops_hash, "CtlAddWatch succeeded");
@@ -581,6 +636,24 @@ impl SyncEngine {
         )?;
 
         Ok((sync_client, Arc::new(event_ws), nas_rx))
+    }
+
+    async fn set_task_error_from(
+        &self,
+        task_id: i64,
+        nas_acc_id: i64,
+        err: &CoreError,
+    ) -> CoreResult<()> {
+        let err_status = if err.is_auth_expired() {
+            self.status.emit(EngineEvent::AuthExpired {
+                nas_acc_id,
+                reason: err.to_string(),
+            });
+            TaskStatus::AccountError
+        } else {
+            TaskStatus::Error
+        };
+        self.set_task_errored(task_id, err_status).await
     }
 
     async fn set_task_errored(&self, task_id: i64, status: TaskStatus) -> CoreResult<()> {
@@ -1310,6 +1383,11 @@ async fn handle_local_batch(
                 let full_path = pc_root.join(rel_path.replace('/', "\\"));
                 if is_dir || is_dir_hint(&full_path) {
                     ensure_remote_dir_chain(client, &rel_path).await?;
+                    if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                        if let Err(e) = cf_hook.mark_in_sync(&full_path).await {
+                            tracing::debug!(task_id = task.id, error = %e, "mark_in_sync after dir create non-fatal");
+                        }
+                    }
                     continue;
                 }
                 if !full_path.is_file() {
@@ -1324,6 +1402,7 @@ async fn handle_local_batch(
                     store,
                     dispatcher,
                     status,
+                    cf_hook,
                     task,
                     client,
                     echo,
@@ -1340,6 +1419,11 @@ async fn handle_local_batch(
                 let full_path = pc_root.join(rel_path.replace('/', "\\"));
                 if is_dir_hint(&full_path) {
                     ensure_remote_dir_chain(client, &rel_path).await?;
+                    if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                        if let Err(e) = cf_hook.mark_in_sync(&full_path).await {
+                            tracing::debug!(task_id = task.id, error = %e, "mark_in_sync after dir modify non-fatal");
+                        }
+                    }
                     continue;
                 }
                 if !full_path.is_file() {
@@ -1354,6 +1438,7 @@ async fn handle_local_batch(
                     store,
                     dispatcher,
                     status,
+                    cf_hook,
                     task,
                     client,
                     echo,
@@ -1505,6 +1590,7 @@ async fn handle_nas_event_batch(
                         store,
                         dispatcher,
                         status,
+                        cf_hook,
                         task,
                         client,
                         echo,
@@ -1557,6 +1643,7 @@ async fn handle_nas_event_batch(
                     store,
                     dispatcher,
                     status,
+                    cf_hook,
                     task,
                     client,
                     echo,
@@ -1663,7 +1750,7 @@ async fn execute_three_way_action(
         ThreeWayAction::Upload => {
             if let Some(lm) = local_meta {
                 execute_upload(
-                    store, dispatcher, status, task, client, echo, rel_path, &local_path, lm, base,
+                    store, dispatcher, status, cf_hook, task, client, echo, rel_path, &local_path, lm, base,
                 )
                 .await?;
             }
@@ -1690,7 +1777,7 @@ async fn execute_three_way_action(
                         .await?;
                 } else {
                     execute_download(
-                        store, dispatcher, status, task, client, echo, rel_path, &local_path, rm,
+                        store, dispatcher, status, cf_hook, task, client, echo, rel_path, &local_path, rm,
                     )
                     .await?;
                 }
@@ -1725,7 +1812,7 @@ async fn execute_three_way_action(
             }
             if let Some(rm) = remote_meta {
                 execute_download(
-                    store, dispatcher, status, task, client, echo, rel_path, &local_path, rm,
+                    store, dispatcher, status, cf_hook, task, client, echo, rel_path, &local_path, rm,
                 )
                 .await?;
             }
@@ -1739,6 +1826,7 @@ async fn execute_upload(
     store: &Store,
     dispatcher: &TaskDispatcher,
     status: &StatusTracker,
+    cf_hook: &Arc<dyn CloudFilesHook>,
     task: &Task,
     client: &SyncClient,
     echo: &EchoSuppressor,
@@ -1801,10 +1889,20 @@ async fn execute_upload(
                     payload: None,
                 }),
             )?;
+            if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                if let Err(e) = cf_hook.mark_in_sync(local_path).await {
+                    tracing::debug!(task_id = task.id, error = %e, "mark_in_sync after upload non-fatal");
+                }
+            }
             status.complete_item(task.id, local_meta.size, true).await;
             Ok(())
         }
         Ok(UploadOutcome::NoChange { .. }) => {
+            if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                if let Err(e) = cf_hook.mark_in_sync(local_path).await {
+                    tracing::debug!(task_id = task.id, error = %e, "mark_in_sync after upload non-fatal");
+                }
+            }
             status.complete_item(task.id, local_meta.size, true).await;
             Ok(())
         }
@@ -1829,6 +1927,7 @@ async fn execute_download(
     store: &Store,
     dispatcher: &TaskDispatcher,
     status: &StatusTracker,
+    cf_hook: &Arc<dyn CloudFilesHook>,
     task: &Task,
     client: &SyncClient,
     echo: &EchoSuppressor,
@@ -1891,6 +1990,11 @@ async fn execute_download(
                     payload: None,
                 }),
             )?;
+            if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                if let Err(e) = cf_hook.mark_in_sync(local_path).await {
+                    tracing::debug!(task_id = task.id, error = %e, "mark_in_sync after download non-fatal");
+                }
+            }
             status.complete_item(task.id, remote_meta.size, true).await;
             Ok(())
         }

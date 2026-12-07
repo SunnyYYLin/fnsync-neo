@@ -14,6 +14,7 @@ use windows::Win32::System::Pipes::{
 };
 
 pub const PIPE_NAME: &str = r"\\.\pipe\FnSyncContextMenu";
+pub const PIPE_NAME_TEST: &str = r"\\.\pipe\FnSyncContextMenu_Arm64Test";
 pub const WAIT_TIMEOUT_MS: u32 = 5_000;
 pub const READ_CHUNK_SIZE: usize = 64 * 1024;
 pub const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
@@ -77,6 +78,20 @@ impl Drop for OwnedHandle {
 /// over `[files.len() as u64, file_0, 0xff, file_1, 0xff, ...]`.
 pub fn siphash13_files_key(files: &[String]) -> u64 {
     let mut s = SipHash13::new(0, 0);
+    s.write(&(files.len() as u64).to_le_bytes());
+    for f in files {
+        s.write(f.as_bytes());
+        s.write(&[0xff]);
+    }
+    s.finish()
+}
+
+/// Computes a SipHash-1-3 cache key scoped by both `pipe_name` and `files`.
+pub fn siphash13_pipe_files_key(pipe_name: &str, files: &[String]) -> u64 {
+    let mut s = SipHash13::new(0, 0);
+    s.write(&(pipe_name.len() as u64).to_le_bytes());
+    s.write(pipe_name.as_bytes());
+    s.write(&[0xfe]);
     s.write(&(files.len() as u64).to_le_bytes());
     for f in files {
         s.write(f.as_bytes());
@@ -178,10 +193,14 @@ pub fn invalidate_cache() {
 }
 
 pub fn query_menu_states_cached(files: &[String]) -> Option<MenuStates> {
+    query_menu_states_cached_on(PIPE_NAME, files)
+}
+
+pub fn query_menu_states_cached_on(pipe_name: &str, files: &[String]) -> Option<MenuStates> {
     if files.is_empty() {
         return None;
     }
-    let key = siphash13_files_key(files);
+    let key = siphash13_pipe_files_key(pipe_name, files);
     let now = Instant::now();
     if let Ok(guard) = MENU_STATES_CACHE.lock() {
         if let Some(entry) = guard.as_ref() {
@@ -194,7 +213,7 @@ pub fn query_menu_states_cached(files: &[String]) -> Option<MenuStates> {
     let req = IpcRequest::QueryMenuStates {
         files: files.to_vec(),
     };
-    let resp = send_pipe_request(&req)?;
+    let resp = send_pipe_request_on(pipe_name, &req)?;
     if let IpcResponse::MenuStates(states) = resp {
         if let Ok(mut guard) = MENU_STATES_CACHE.lock() {
             *guard = Some(CacheEntry {
@@ -210,20 +229,28 @@ pub fn query_menu_states_cached(files: &[String]) -> Option<MenuStates> {
 }
 
 pub fn invoke_command(command: &str, files: &[String]) -> bool {
+    invoke_command_on(PIPE_NAME, command, files)
+}
+
+pub fn invoke_command_on(pipe_name: &str, command: &str, files: &[String]) -> bool {
     invalidate_cache();
     let req = IpcRequest::Invoke {
         command: command.to_string(),
         files: files.to_vec(),
     };
     matches!(
-        send_pipe_request(&req),
+        send_pipe_request_on(pipe_name, &req),
         Some(IpcResponse::Ok | IpcResponse::Pong)
     )
 }
 
 pub fn send_pipe_request(request: &IpcRequest) -> Option<IpcResponse> {
+    send_pipe_request_on(PIPE_NAME, request)
+}
+
+pub fn send_pipe_request_on(pipe_name: &str, request: &IpcRequest) -> Option<IpcResponse> {
     let payload = serde_json::to_vec(request).ok()?;
-    let wide_pipe: Vec<u16> = PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_pipe: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
 
     if !unsafe { WaitNamedPipeW(PCWSTR(wide_pipe.as_ptr()), WAIT_TIMEOUT_MS) }.as_bool() {
         // Still attempt CreateFileW once only if pipe was immediately created? Standard pattern: WaitNamedPipeW failed -> return None.
@@ -353,6 +380,10 @@ mod tests {
         assert_eq!(siphash13_files_key(&a), siphash13_files_key(&b));
         assert_ne!(siphash13_files_key(&a), siphash13_files_key(&c));
         assert_ne!(siphash13_files_key(&a), siphash13_files_key(&d));
+        assert_ne!(
+            siphash13_pipe_files_key(PIPE_NAME, &a),
+            siphash13_pipe_files_key(PIPE_NAME_TEST, &a)
+        );
     }
 
     #[test]

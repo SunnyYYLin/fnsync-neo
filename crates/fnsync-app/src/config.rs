@@ -21,6 +21,10 @@ pub struct CliArgs {
     pub autostart: bool,
     /// Open the local web dashboard in the default browser on startup (`--open`).
     pub open_browser: bool,
+    /// Explicit fallback SyncRoot AUMID override (`--aumid <val>`).
+    pub explicit_aumid: Option<String>,
+    /// Explicit SyncRoot ID prefix override (`--sync-root-prefix <val>`).
+    pub sync_root_prefix: Option<String>,
     /// Print CLI help and exit (`--help` / `-h`).
     pub help: bool,
 }
@@ -67,6 +71,18 @@ impl CliArgs {
                         .ok_or_else(|| "--pipe-name requires a name argument".to_string())?;
                     out.pipe_name = Some(val);
                 }
+                "--aumid" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "--aumid requires an AUMID argument".to_string())?;
+                    out.explicit_aumid = Some(val);
+                }
+                "--sync-root-prefix" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "--sync-root-prefix requires a prefix argument".to_string())?;
+                    out.sync_root_prefix = Some(val);
+                }
                 other if other.starts_with("--data-dir=") => {
                     out.data_dir = Some(PathBuf::from(&other["--data-dir=".len()..]));
                 }
@@ -78,6 +94,12 @@ impl CliArgs {
                 }
                 other if other.starts_with("--pipe-name=") => {
                     out.pipe_name = Some(other["--pipe-name=".len()..].to_string());
+                }
+                other if other.starts_with("--aumid=") => {
+                    out.explicit_aumid = Some(other["--aumid=".len()..].to_string());
+                }
+                other if other.starts_with("--sync-root-prefix=") => {
+                    out.sync_root_prefix = Some(other["--sync-root-prefix=".len()..].to_string());
                 }
                 unknown => {
                     return Err(format!("unknown CLI argument: {unknown}"));
@@ -93,14 +115,16 @@ impl CliArgs {
         "fnsync-app.exe [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-           --data-dir <path>     Directory for fnsync_state.sqlite and runtime logs\n\
-           --port <u16>          Local dashboard HTTP port (0 = ephemeral, default 0)\n\
-           --pipe-name <name>    Context menu pipe name or \\\\.\\pipe\\... path\n\
-           --isolated            Isolated mode (temp data dir, isolated pipe, no SyncRoot/registry side effects)\n\
-           --no-tray             Disable Win32 system tray icon\n\
-           --autostart           Register HKCU Run autostart (ignored under --isolated)\n\
-           --open                Open web dashboard in system browser at startup\n\
-           -h, --help            Show this help message"
+           --data-dir <path>           Directory for fnsync_state.sqlite and runtime logs\n\
+           --port <u16>                Local dashboard HTTP port (0 = ephemeral, default 0)\n\
+           --pipe-name <name>          Context menu pipe name or \\\\.\\pipe\\... path\n\
+           --aumid <val>               Explicit fallback SyncRoot AUMID override\n\
+           --sync-root-prefix <val>    Explicit SyncRoot ID prefix override\n\
+           --isolated                  Isolated mode (temp data dir, isolated pipe, no SyncRoot/registry side effects)\n\
+           --no-tray                   Disable Win32 system tray icon\n\
+           --autostart                 Register HKCU Run autostart (ignored under --isolated)\n\
+           --open                      Open web dashboard in system browser at startup\n\
+           -h, --help                  Show this help message"
     }
 }
 
@@ -121,6 +145,10 @@ pub struct RuntimeConfig {
     pub autostart: bool,
     /// Whether to launch the browser on startup.
     pub open_browser: bool,
+    /// Optional explicit fallback SyncRoot AUMID override.
+    pub explicit_aumid: Option<String>,
+    /// Optional SyncRoot ID prefix override.
+    pub sync_root_prefix: Option<String>,
 }
 
 impl RuntimeConfig {
@@ -147,6 +175,8 @@ impl RuntimeConfig {
             no_tray: cli.no_tray,
             autostart: cli.autostart && !cli.isolated,
             open_browser: cli.open_browser,
+            explicit_aumid: cli.explicit_aumid,
+            sync_root_prefix: cli.sync_root_prefix,
         }
     }
 

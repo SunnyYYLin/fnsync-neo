@@ -50,11 +50,21 @@ pub const fn is_retryable_transfer_hr(hr: i32) -> bool {
 pub trait TransferSink: Send + Sync {
     /// Transfers `data` at `offset` (or sends a completion/failure status if `completion_status != 0`).
     fn transfer_data(&self, offset: i64, data: &[u8], completion_status: i32) -> Result<(), i32>;
+
+    /// Fails/completes the remaining `[offset, offset + length)` range with `completion_status != 0`
+    /// and a null buffer.
+    fn fail_range(&self, offset: i64, _length: i64, completion_status: i32) -> Result<(), i32> {
+        self.transfer_data(offset, &[], completion_status)
+    }
 }
 
 impl<T: TransferSink + ?Sized> TransferSink for Arc<T> {
     fn transfer_data(&self, offset: i64, data: &[u8], completion_status: i32) -> Result<(), i32> {
         (**self).transfer_data(offset, data, completion_status)
+    }
+
+    fn fail_range(&self, offset: i64, length: i64, completion_status: i32) -> Result<(), i32> {
+        (**self).fail_range(offset, length, completion_status)
     }
 }
 
@@ -81,10 +91,14 @@ impl CfTransferSink {
             request_key,
         }
     }
-}
 
-impl TransferSink for CfTransferSink {
-    fn transfer_data(&self, offset: i64, data: &[u8], completion_status: i32) -> Result<(), i32> {
+    fn execute_transfer(
+        &self,
+        offset: i64,
+        buffer: *const c_void,
+        length: i64,
+        completion_status: i32,
+    ) -> Result<(), i32> {
         let op_info = CF_OPERATION_INFO {
             StructSize: std::mem::size_of::<CF_OPERATION_INFO>() as u32,
             Type: CF_OPERATION_TYPE_TRANSFER_DATA,
@@ -94,24 +108,34 @@ impl TransferSink for CfTransferSink {
             SyncStatus: std::ptr::null(),
             RequestKey: self.request_key,
         };
-        let buf_ptr: *const c_void = if data.is_empty() {
-            std::ptr::null()
-        } else {
-            data.as_ptr().cast()
-        };
         let mut op_params = CF_OPERATION_PARAMETERS {
             ParamSize: std::mem::size_of::<CF_OPERATION_PARAMETERS>() as u32,
             Anonymous: CF_OPERATION_PARAMETERS_0 {
                 TransferData: CF_OPERATION_PARAMETERS_0_6 {
                     Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
                     CompletionStatus: NTSTATUS(completion_status),
-                    Buffer: buf_ptr,
+                    Buffer: buffer,
                     Offset: offset,
-                    Length: data.len() as i64,
+                    Length: length,
                 },
             },
         };
         unsafe { self.cldapi.execute(&op_info, &mut op_params) }.map_err(|hr| hr.0)
+    }
+}
+
+impl TransferSink for CfTransferSink {
+    fn transfer_data(&self, offset: i64, data: &[u8], completion_status: i32) -> Result<(), i32> {
+        let buf_ptr: *const c_void = if data.is_empty() {
+            std::ptr::null()
+        } else {
+            data.as_ptr().cast()
+        };
+        self.execute_transfer(offset, buf_ptr, data.len() as i64, completion_status)
+    }
+
+    fn fail_range(&self, offset: i64, length: i64, completion_status: i32) -> Result<(), i32> {
+        self.execute_transfer(offset, std::ptr::null(), length, completion_status)
     }
 }
 
@@ -450,8 +474,10 @@ impl DemandWriter {
     /// Notifies CFAPI of a failed transfer using `ntstatus` (e.g., `STATUS_UNSUCCESSFUL`) and clears progress.
     pub fn fail(&mut self, ntstatus: i32) {
         self.finished = true;
-        let offset = self.start_offset + self.bytes_written() as i64;
-        let _ = self.sink.transfer_data(offset, &[], ntstatus);
+        let written = self.bytes_written();
+        let offset = self.start_offset + written as i64;
+        let remaining = self.total_size.saturating_sub(written) as i64;
+        let _ = self.sink.fail_range(offset, remaining, ntstatus);
         if let Some(ref reporter) = self.progress {
             let _ = reporter.clear_progress();
         }

@@ -12,9 +12,9 @@ use fnsync_cfapi::{
     connector::SyncRootConnector,
     hydration::{DemandWriter, ShellProgressReporter},
     placeholder::{
+        convert_to_placeholder, create_placeholders,
         dehydrate_placeholder as cf_dehydrate_placeholder, get_placeholder_info, is_placeholder,
-        mark_placeholder_in_sync, create_placeholders, PlaceholderCreateSpec,
-        UPDATE_FLAGS_MARK_IN_SYNC_PARTIAL,
+        mark_placeholder_in_sync, PlaceholderCreateSpec, UPDATE_FLAGS_MARK_IN_SYNC_PARTIAL,
     },
     registrar::{register_sync_root, unregister_sync_root, SyncRootConfig},
     shell_notify::{notify_update_dir, notify_update_item},
@@ -34,7 +34,10 @@ use fnsync_core::{
 };
 use fnsync_proto::{
     http_sync::unix_secs_to_filetime,
-    models::{CfInSyncState, CfPinAction, MenuStates, NodeType, PlaceholderIdentity, Task},
+    models::{
+        CfInSyncState, CfPinAction, FileStatus, MenuStates, NodeData, NodeType,
+        PlaceholderIdentity, Task, ROOT_NODE_ID,
+    },
 };
 use uuid::Uuid;
 use windows::core::PCWSTR;
@@ -109,6 +112,8 @@ pub struct CloudFilesBridge {
     cldapi: Arc<CldApi>,
     runtime: tokio::runtime::Handle,
     isolated: bool,
+    explicit_aumid: Option<String>,
+    sync_root_prefix: Option<String>,
     engine: OnceLock<Weak<SyncEngine>>,
     connections: Mutex<HashMap<i64, SyncRootConnector>>,
     ui_opener: OnceLock<Arc<dyn Fn() + Send + Sync>>,
@@ -127,6 +132,8 @@ impl CloudFilesBridge {
             cldapi,
             runtime,
             isolated,
+            explicit_aumid: None,
+            sync_root_prefix: None,
             engine: OnceLock::new(),
             connections: Mutex::new(HashMap::new()),
             ui_opener: OnceLock::new(),
@@ -145,10 +152,55 @@ impl CloudFilesBridge {
             cldapi,
             runtime,
             isolated,
+            explicit_aumid: None,
+            sync_root_prefix: None,
             engine: OnceLock::new(),
             connections: Mutex::new(HashMap::new()),
             ui_opener: OnceLock::new(),
         }
+    }
+
+    /// Configures optional explicit fallback AUMID and SyncRoot ID prefix overrides.
+    pub fn with_sync_root_identity(
+        mut self,
+        explicit_aumid: Option<String>,
+        sync_root_prefix: Option<String>,
+    ) -> Self {
+        self.explicit_aumid = explicit_aumid;
+        self.sync_root_prefix = sync_root_prefix;
+        self
+    }
+
+    /// Computes the Windows SyncRoot ID for `task`, honoring `sync_root_prefix` if set.
+    pub fn sync_root_id_for(&self, task: &Task) -> String {
+        if let Some(ref prefix) = self.sync_root_prefix {
+            if !prefix.is_empty() {
+                return format!("{prefix}!Task-{}", task.id);
+            }
+        }
+        if !task.identifier.trim().is_empty() {
+            task.identifier.clone()
+        } else {
+            format!("FnSync!Task-{}", task.id)
+        }
+    }
+
+    /// Builds a [`SyncRootConfig`] for `task` using this bridge's identity overrides.
+    pub fn build_sync_root_config(&self, task: &Task) -> SyncRootConfig {
+        let has_prefix = self
+            .sync_root_prefix
+            .as_ref()
+            .is_some_and(|p| !p.is_empty());
+        let display = if has_prefix {
+            format!("飞牛同步 (ARM64) - {}", task.name)
+        } else if task.name.trim().is_empty() {
+            format!("FnSync Task {}", task.id)
+        } else {
+            task.name.clone()
+        };
+        let mut cfg = SyncRootConfig::new(self.sync_root_id_for(task), display, &task.pc_path);
+        cfg.explicit_aumid = self.explicit_aumid.clone();
+        cfg
     }
 
     /// Attaches a weak reference to [`SyncEngine`] after engine construction.
@@ -315,7 +367,7 @@ impl CloudFilesHook for CloudFilesBridge {
             tracing::debug!(task_id = task.id, "isolated mode: skipping register_sync_root");
             return Ok(());
         }
-        let cfg = build_sync_root_config(task);
+        let cfg = self.build_sync_root_config(task);
         let path = cfg.sync_root_path.clone();
         if !path.exists() {
             tokio::fs::create_dir_all(&path).await?;
@@ -340,7 +392,7 @@ impl CloudFilesHook for CloudFilesBridge {
             return Ok(());
         }
         let cldapi = Arc::clone(&self.cldapi);
-        let sync_root_id = sync_root_id_for_task(task);
+        let sync_root_id = self.sync_root_id_for(task);
         let pc_path = PathBuf::from(&task.pc_path);
         tokio::task::spawn_blocking(move || {
             unregister_sync_root(Some(&cldapi), Some(&sync_root_id), Some(&pc_path), None)
@@ -452,18 +504,27 @@ impl CloudFilesHook for CloudFilesBridge {
                 .unwrap_or_else(|| req.rel_path.clone());
 
             let identity = PlaceholderIdentity::new(req.task_id as u64, node_id.clone());
-            let mut spec = if req.node_type == NodeType::Dir {
-                PlaceholderCreateSpec::directory(file_name, identity)
+            if req.local_path.exists() {
+                if !is_placeholder(&cldapi, &req.local_path).unwrap_or(false) {
+                    convert_to_placeholder(&cldapi, &req.local_path, &identity, req.mark_in_sync)
+                        .map_err(cf_err_to_core)?;
+                } else if req.mark_in_sync {
+                    mark_placeholder_in_sync(&cldapi, &req.local_path).map_err(cf_err_to_core)?;
+                }
             } else {
-                PlaceholderCreateSpec::file(file_name, req.file_size, identity)
-            };
-            spec.mark_in_sync = req.mark_in_sync;
-            spec.creation_time = unix_secs_to_filetime(req.created_at_secs) as i64;
-            spec.last_write_time = unix_secs_to_filetime(req.modified_at_secs) as i64;
-            spec.last_access_time = spec.last_write_time;
-            spec.change_time = spec.last_write_time;
+                let mut spec = if req.node_type == NodeType::Dir {
+                    PlaceholderCreateSpec::directory(file_name, identity)
+                } else {
+                    PlaceholderCreateSpec::file(file_name, req.file_size, identity)
+                };
+                spec.mark_in_sync = req.mark_in_sync;
+                spec.creation_time = unix_secs_to_filetime(req.created_at_secs) as i64;
+                spec.last_write_time = unix_secs_to_filetime(req.modified_at_secs) as i64;
+                spec.last_access_time = spec.last_write_time;
+                spec.change_time = spec.last_write_time;
 
-            create_placeholders(&cldapi, parent_dir, &[spec]).map_err(cf_err_to_core)?;
+                create_placeholders(&cldapi, parent_dir, &[spec]).map_err(cf_err_to_core)?;
+            }
 
             let file_index = get_placeholder_info(&cldapi, &req.local_path)
                 .ok()
@@ -572,22 +633,49 @@ impl CloudFilesHook for CloudFilesBridge {
         let path = path.to_path_buf();
 
         tokio::task::spawn_blocking(move || {
-            mark_placeholder_in_sync(&cldapi, &path).map_err(cf_err_to_core)?;
-            if let Ok(info) = get_placeholder_info(&cldapi, &path) {
-                if let Ok(id) = info.parse_identity() {
-                    let task_id = id.task_id as i64;
-                    if let Ok(Some(node)) = store.get_file_node(task_id, &id.node_id) {
-                        let _ = store.update_node_cf_state(
-                            task_id,
-                            &node.node.id,
-                            node.cf_pin_state,
-                            CfInSyncState::InSync as i32,
-                            info.is_hydrated() || node.hydrated,
-                            0,
-                        );
+            if !is_placeholder(&cldapi, &path).unwrap_or(false) {
+                if let Some(task) = find_task_for_path(&store, &path)? {
+                    let rel = strip_task_rel_path(&task, &path)?;
+                    if !rel.is_empty() {
+                        let node_type = if path.is_dir() {
+                            NodeType::Dir
+                        } else {
+                            NodeType::File
+                        };
+                        let node_id = ensure_file_node_for_rel(&store, task.id, &rel, node_type)?;
+                        let identity = PlaceholderIdentity::new(task.id as u64, node_id.clone());
+                        convert_to_placeholder(&cldapi, &path, &identity, true)
+                            .map_err(cf_err_to_core)?;
+                        if let Ok(Some(mut rec)) = store.get_file_node(task.id, &node_id) {
+                            let file_index = get_placeholder_info(&cldapi, &path)
+                                .ok()
+                                .and_then(|info| (info.file_id > 0).then_some(info.file_id as u64));
+                            rec.node.file_index = file_index.or(rec.node.file_index);
+                            rec.cf_in_sync = CfInSyncState::InSync as i32;
+                            rec.hydrated = true;
+                            let _ = store.upsert_file_node(&rec);
+                        }
+                    }
+                }
+            } else {
+                mark_placeholder_in_sync(&cldapi, &path).map_err(cf_err_to_core)?;
+                if let Ok(info) = get_placeholder_info(&cldapi, &path) {
+                    if let Ok(id) = info.parse_identity() {
+                        let task_id = id.task_id as i64;
+                        if let Ok(Some(node)) = store.get_file_node(task_id, &id.node_id) {
+                            let _ = store.update_node_cf_state(
+                                task_id,
+                                &node.node.id,
+                                node.cf_pin_state,
+                                CfInSyncState::InSync as i32,
+                                info.is_hydrated() || node.hydrated,
+                                0,
+                            );
+                        }
                     }
                 }
             }
+            notify_update_item(&path);
             Ok(())
         })
         .await
@@ -996,21 +1084,60 @@ impl CfSyncDelegate for EngineBoundSyncDelegate {
     }
 }
 
-fn sync_root_id_for_task(task: &Task) -> String {
-    if !task.identifier.trim().is_empty() {
-        task.identifier.clone()
-    } else {
-        format!("FnSync!Task-{}", task.id)
+fn ensure_file_node_for_rel(
+    store: &Store,
+    task_id: i64,
+    rel_path: &str,
+    node_type: NodeType,
+) -> CoreResult<String> {
+    if let Some(existing) = store.get_node_by_rel_path(task_id, rel_path)? {
+        return Ok(existing.node.id);
     }
-}
+    let normalized = rel_path.replace('\\', "/");
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let mut parent_id = ROOT_NODE_ID.to_string();
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
 
-fn build_sync_root_config(task: &Task) -> SyncRootConfig {
-    let display = if task.name.trim().is_empty() {
-        format!("FnSync Task {}", task.id)
-    } else {
-        task.name.clone()
-    };
-    SyncRootConfig::new(sync_root_id_for_task(task), display, &task.pc_path)
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        if let Some(child) = store.get_child_by_name(task_id, &parent_id, seg)? {
+            parent_id = child.node.id;
+            if is_last {
+                return Ok(parent_id);
+            }
+        } else {
+            let new_id = Uuid::new_v4().to_string();
+            let rec = FileNodeRecord::from_node(NodeData {
+                id: new_id.clone(),
+                parent_id: Some(parent_id.clone()),
+                name: (*seg).to_string(),
+                node_type: if is_last { node_type } else { NodeType::Dir },
+                task_id,
+                status: FileStatus::Initialized,
+                version: None,
+                local_modified_time: None,
+                nas_modified_time: None,
+                file_index: None,
+                created_at: now_s,
+                update_at: now_s,
+                file_size: None,
+                hash: None,
+                pinned: false,
+            });
+            store.upsert_file_node(&rec)?;
+            parent_id = new_id;
+            if is_last {
+                return Ok(parent_id);
+            }
+        }
+    }
+    Ok(ROOT_NODE_ID.to_string())
 }
 
 fn find_task_for_path(store: &Store, path: &Path) -> CoreResult<Option<Task>> {

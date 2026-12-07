@@ -78,15 +78,17 @@ pub struct SyncRootConfig {
     ///
     /// Supports both production [`FALLBACK_AUMID`] and isolated test AUMIDs.
     pub fallback_aumid: String,
+    /// Optional explicit `AUMID` that, when set, is always written regardless of MSIX prefix checks.
+    pub explicit_aumid: Option<String>,
     /// Optional Explorer navigation-pane CLSID (`{...}`) to register under `Desktop\NameSpace` and `Classes\CLSID`.
     pub explorer_clsid: Option<String>,
-    /// `StorageProviderSyncRootInfo::AllowPinning` (`false`).
+    /// `StorageProviderSyncRootInfo::AllowPinning` (`true`).
     pub allow_pinning: bool,
     /// `StorageProviderHydrationPolicy` (`2` = `Full`).
     pub hydration_policy: i32,
     /// `StorageProviderHydrationPolicyModifier` (`0` = `None`).
     pub hydration_modifier: u32,
-    /// `StorageProviderPopulationPolicy` (`2` = `Full`).
+    /// `StorageProviderPopulationPolicy` (`2` = `AlwaysFull`).
     pub population_policy: i32,
     /// `StorageProviderInSyncPolicy` (`0x11` = `FileCreationTime | DirectoryCreationTime`).
     pub in_sync_policy: u32,
@@ -114,11 +116,12 @@ impl SyncRootConfig {
             context: SYNC_ROOT_CONTEXT.to_vec(),
             package_family_prefix: PRODUCTION_PACKAGE_PREFIX.to_string(),
             fallback_aumid: FALLBACK_AUMID.to_string(),
+            explicit_aumid: None,
             explorer_clsid: None,
-            allow_pinning: false,
+            allow_pinning: true,
             hydration_policy: StorageProviderHydrationPolicy::Full.0,
             hydration_modifier: StorageProviderHydrationPolicyModifier::None.0,
-            population_policy: StorageProviderPopulationPolicy::Full.0,
+            population_policy: StorageProviderPopulationPolicy::AlwaysFull.0,
             in_sync_policy: SYNC_ROOT_IN_SYNC_POLICY,
             hardlink_policy: StorageProviderHardlinkPolicy::None.0,
             show_siblings_as_group: false,
@@ -399,10 +402,10 @@ fn reg_set_dword(root: HKEY, subkey: &str, value_name: &str, value: u32) -> CfRe
 
 fn write_fallback_aumid(sync_root_id: &str, aumid: &str) -> CfResult<()> {
     let key_path = format!(r"{SYNC_ROOT_MANAGER_KEY}\{sync_root_id}");
-    if reg_create_and_set_sz(HKEY_CURRENT_USER, &key_path, Some("AUMID"), aumid).is_ok() {
+    if reg_create_and_set_sz(HKEY_LOCAL_MACHINE, &key_path, Some("AUMID"), aumid).is_ok() {
         return Ok(());
     }
-    reg_create_and_set_sz(HKEY_LOCAL_MACHINE, &key_path, Some("AUMID"), aumid)
+    reg_create_and_set_sz(HKEY_CURRENT_USER, &key_path, Some("AUMID"), aumid)
 }
 
 fn register_explorer_namespace(
@@ -490,7 +493,10 @@ pub fn register_sync_root(cfg: &SyncRootConfig) -> CfResult<RegisterResult> {
         StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(&cfg.sync_root_id))
             .is_ok();
 
-    let wrote_fallback_aumid = if !has_msix_package_prefix(&cfg.package_family_prefix) {
+    let wrote_fallback_aumid = if let Some(ref aumid) = cfg.explicit_aumid {
+        write_fallback_aumid(&cfg.sync_root_id, aumid)?;
+        true
+    } else if !has_msix_package_prefix(&cfg.package_family_prefix) {
         write_fallback_aumid(&cfg.sync_root_id, &cfg.fallback_aumid)?;
         true
     } else {

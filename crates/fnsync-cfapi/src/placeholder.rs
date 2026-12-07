@@ -231,7 +231,12 @@ pub fn is_placeholder(cldapi: &CldApi, path: &Path) -> CfResult<bool> {
         find_data.dwFileAttributes,
         find_data.dwReserved0,
     );
-    Ok((state.0 & CF_PLACEHOLDER_STATE_PLACEHOLDER.0) != 0)
+    if (state.0 & CF_PLACEHOLDER_STATE_PLACEHOLDER.0) != 0 {
+        return Ok(true);
+    }
+    // cldflt.sys strips reparse/offline/sparse attributes from FindFirstFileW for processes
+    // without PHCM_EXPOSE_PLACEHOLDERS; verify via CfGetPlaceholderInfo on a 0-access handle.
+    Ok(get_placeholder_info(cldapi, path).is_ok())
 }
 
 /// Converts an existing normal file or directory into a CFAPI placeholder.

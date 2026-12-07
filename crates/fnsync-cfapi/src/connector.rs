@@ -160,15 +160,18 @@ unsafe fn extract_identity(info: &CF_CALLBACK_INFO) -> (Vec<u8>, Option<Placehol
     (slice.to_vec(), parsed)
 }
 
-unsafe fn resolve_full_path(info: &CF_CALLBACK_INFO, normalized: &str) -> PathBuf {
-    if normalized.starts_with(r"\\") || normalized.as_bytes().get(1) == Some(&b':') {
-        return PathBuf::from(normalized);
+unsafe fn resolve_full_path_string(info: &CF_CALLBACK_INFO, path_str: &str) -> String {
+    if path_str.is_empty()
+        || path_str.starts_with(r"\\")
+        || path_str.as_bytes().get(1) == Some(&b':')
+    {
+        return path_str.to_string();
     }
     let dos = pcwstr_to_string(info.VolumeDosName);
     if !dos.is_empty() {
-        PathBuf::from(format!("{dos}{normalized}"))
+        format!("{dos}{path_str}")
     } else {
-        PathBuf::from(normalized)
+        path_str.to_string()
     }
 }
 
@@ -195,8 +198,9 @@ unsafe extern "system" fn cb_fetch_data(
             return;
         };
 
-        let normalized_path = pcwstr_to_string(info.NormalizedPath);
-        let full_path = resolve_full_path(info, &normalized_path);
+        let raw_normalized = pcwstr_to_string(info.NormalizedPath);
+        let normalized_path = resolve_full_path_string(info, &raw_normalized);
+        let full_path = PathBuf::from(&normalized_path);
         let (file_identity, parsed_identity) = extract_identity(info);
         let fetch = params.Anonymous.FetchData;
 
@@ -267,7 +271,8 @@ unsafe extern "system" fn cb_cancel_fetch_data(
             return;
         };
 
-        let normalized_path = pcwstr_to_string(info.NormalizedPath);
+        let raw_normalized = pcwstr_to_string(info.NormalizedPath);
+        let normalized_path = resolve_full_path_string(info, &raw_normalized);
         let (file_identity, parsed_identity) = extract_identity(info);
         let cancel = params.Anonymous.Cancel;
         let fetch_range = cancel.Anonymous.FetchData;
@@ -297,11 +302,13 @@ unsafe extern "system" fn cb_rename_completion(
             return;
         };
 
-        let target_path = pcwstr_to_string(info.NormalizedPath);
+        let raw_target = pcwstr_to_string(info.NormalizedPath);
+        let target_path = resolve_full_path_string(info, &raw_target);
         let (file_identity, parsed_identity) = extract_identity(info);
         let rename = params.Anonymous.RenameCompletion;
-        let source_path = pcwstr_to_string(rename.SourcePath);
-        let target_full = resolve_full_path(info, &target_path);
+        let raw_source = pcwstr_to_string(rename.SourcePath);
+        let source_path = resolve_full_path_string(info, &raw_source);
+        let target_full = PathBuf::from(&target_path);
 
         let _ = state.delegate.on_rename_completion(RenameCompletionContext {
             source_path,
@@ -328,8 +335,9 @@ unsafe extern "system" fn cb_dehydrate(
             return;
         };
 
-        let normalized_path = pcwstr_to_string(info.NormalizedPath);
-        let full_path = resolve_full_path(info, &normalized_path);
+        let raw_normalized = pcwstr_to_string(info.NormalizedPath);
+        let normalized_path = resolve_full_path_string(info, &raw_normalized);
+        let full_path = PathBuf::from(&normalized_path);
         let (file_identity, parsed_identity) = extract_identity(info);
         let dehydrate = params.Anonymous.Dehydrate;
 
@@ -393,7 +401,8 @@ unsafe extern "system" fn cb_dehydrate_completion(
             return;
         };
 
-        let normalized_path = pcwstr_to_string(info.NormalizedPath);
+        let raw_normalized = pcwstr_to_string(info.NormalizedPath);
+        let normalized_path = resolve_full_path_string(info, &raw_normalized);
         let (file_identity, parsed_identity) = extract_identity(info);
         let dc = params.Anonymous.DehydrateCompletion;
 

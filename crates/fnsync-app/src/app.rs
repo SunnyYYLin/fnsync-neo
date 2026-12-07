@@ -47,7 +47,11 @@ impl AppInstance {
 
         let bridge = Arc::new(
             CloudFilesBridge::new(store.clone(), runtime.clone(), config.isolated)
-                .map_err(cf_err_to_core)?,
+                .map_err(cf_err_to_core)?
+                .with_sync_root_identity(
+                    config.explicit_aumid.clone(),
+                    config.sync_root_prefix.clone(),
+                ),
         );
 
         let engine_cfg = SyncEngineConfig {

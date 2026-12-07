@@ -85,6 +85,9 @@ fn cli_and_isolated_config_never_touch_production_paths() {
         "0",
         "--pipe-name",
         "CustomTestPipe",
+        "--aumid",
+        "Test.Aumid!App",
+        "--sync-root-prefix=FnSyncArm64Test",
         "--no-tray",
         "--autostart",
     ])
@@ -94,6 +97,8 @@ fn cli_and_isolated_config_never_touch_production_paths() {
     assert!(cli.no_tray);
     assert!(cli.autostart);
     assert_eq!(cli.port, 0);
+    assert_eq!(cli.explicit_aumid.as_deref(), Some("Test.Aumid!App"));
+    assert_eq!(cli.sync_root_prefix.as_deref(), Some("FnSyncArm64Test"));
 
     let cfg = RuntimeConfig::from_cli(cli);
     assert!(cfg.isolated);
@@ -101,6 +106,14 @@ fn cli_and_isolated_config_never_touch_production_paths() {
     assert!(!cfg.autostart);
     assert_eq!(cfg.data_dir, PathBuf::from(r"C:\Temp\fn_test"));
     assert_eq!(cfg.pipe_name, r"\\.\pipe\CustomTestPipe");
+    assert_eq!(cfg.explicit_aumid.as_deref(), Some("Test.Aumid!App"));
+    assert_eq!(cfg.sync_root_prefix.as_deref(), Some("FnSyncArm64Test"));
+
+    let cli_eq = CliArgs::parse(["--aumid=Other!App", "--sync-root-prefix", "AltPrefix"]).unwrap();
+    assert_eq!(cli_eq.explicit_aumid.as_deref(), Some("Other!App"));
+    assert_eq!(cli_eq.sync_root_prefix.as_deref(), Some("AltPrefix"));
+    assert!(CliArgs::usage().contains("--aumid"));
+    assert!(CliArgs::usage().contains("--sync-root-prefix"));
 
     let default_isolated = RuntimeConfig::from_cli(CliArgs {
         isolated: true,
@@ -124,6 +137,8 @@ async fn isolated_startup_wal_lifecycle_and_shutdown() {
         no_tray: true,
         autostart: false,
         open_browser: false,
+        explicit_aumid: None,
+        sync_root_prefix: None,
     };
 
     let app = AppInstance::start(cfg, tokio::runtime::Handle::current())
@@ -164,6 +179,8 @@ async fn bridge_store_lookup_dehydrate_and_pipe_menu_round_trip() {
         no_tray: true,
         autostart: false,
         open_browser: false,
+        explicit_aumid: None,
+        sync_root_prefix: None,
     };
 
     let app = AppInstance::start(cfg, tokio::runtime::Handle::current())
@@ -735,6 +752,8 @@ async fn axum_api_endpoints_and_sse_round_trip() {
             no_tray: true,
             autostart: false,
             open_browser: false,
+            explicit_aumid: None,
+            sync_root_prefix: None,
         },
         tokio::runtime::Handle::current(),
     )
@@ -942,4 +961,48 @@ async fn axum_api_endpoints_and_sse_round_trip() {
 
     app.shutdown().await.unwrap();
     ws_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridge_sync_root_identity_override_applies_prefix_and_aumid() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path().join("fnsync_state.sqlite")).unwrap();
+    let task = fnsync_proto::models::Task {
+        id: 7,
+        nas_acc_id: 1,
+        name: "MyDocs".to_string(),
+        address: "127.0.0.1:5666".to_string(),
+        conn_type: "ip".to_string(),
+        uuid: "task-uuid-7".to_string(),
+        identifier: "orig.SyncFile-u1-addr".to_string(),
+        mode: SyncMode::Bisynchronous,
+        nas_path: "/vol1/1000/MyDocs".to_string(),
+        pc_path: dir.path().join("MyDocs").to_string_lossy().into_owned(),
+        status: TaskStatus::Init.as_i32(),
+        is_init_sync: 0,
+        created_at: 0,
+        updated_at: 0,
+        open_cloud: 1,
+    };
+
+    let default_bridge =
+        CloudFilesBridge::new(store.clone(), tokio::runtime::Handle::current(), true).unwrap();
+    let default_cfg = default_bridge.build_sync_root_config(&task);
+    assert_eq!(default_cfg.sync_root_id, "orig.SyncFile-u1-addr");
+    assert_eq!(default_cfg.display_name, "MyDocs");
+    assert_eq!(default_cfg.explicit_aumid, None);
+
+    let override_bridge = CloudFilesBridge::new(store, tokio::runtime::Handle::current(), true)
+        .unwrap()
+        .with_sync_root_identity(
+            Some("FnSyncTest_123!App".to_string()),
+            Some("FnSyncArm64Test".to_string()),
+        );
+    let override_cfg = override_bridge.build_sync_root_config(&task);
+    assert_eq!(override_cfg.sync_root_id, "FnSyncArm64Test!Task-7");
+    assert_eq!(override_cfg.display_name, "飞牛同步 (ARM64) - MyDocs");
+    assert_eq!(
+        override_cfg.explicit_aumid.as_deref(),
+        Some("FnSyncTest_123!App")
+    );
 }

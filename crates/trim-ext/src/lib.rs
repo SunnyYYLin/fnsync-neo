@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{
@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::System::Com::{
     CoTaskMemAlloc, CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl,
 };
-use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
+use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
@@ -73,6 +73,26 @@ pub struct ChildCommandMeta {
 }
 
 static DLL_REF_COUNT: AtomicU32 = AtomicU32::new(0);
+static DLL_MODULE: AtomicIsize = AtomicIsize::new(0);
+
+#[derive(Clone, Copy)]
+struct MenuProfile {
+    pipe_name: &'static str,
+    canonical_clsid: GUID,
+    root_title: &'static str,
+}
+
+const PROD_MENU_PROFILE: MenuProfile = MenuProfile {
+    pipe_name: ipc::PIPE_NAME,
+    canonical_clsid: CLSID_TRIM_SYNC_MENU,
+    root_title: "飞牛同步",
+};
+
+const TEST_MENU_PROFILE: MenuProfile = MenuProfile {
+    pipe_name: ipc::PIPE_NAME_TEST,
+    canonical_clsid: CLSID_TRIM_SYNC_MENU_TEST,
+    root_title: "飞牛同步 (ARM64)",
+};
 
 struct DllRef;
 
@@ -108,7 +128,36 @@ fn alloc_co_wide(s: &str) -> windows::core::Result<PWSTR> {
     Ok(PWSTR(ptr))
 }
 
+fn resolve_dll_dir() -> Option<PathBuf> {
+    let raw = DLL_MODULE.load(Ordering::Relaxed);
+    if raw == 0 {
+        return None;
+    }
+    let hmodule = HMODULE(raw as *mut c_void);
+    let mut buf = vec![0u16; MAX_PATH as usize];
+    loop {
+        let len = unsafe { GetModuleFileNameW(hmodule, &mut buf) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() - 1 {
+            let dll_path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+            return dll_path.parent().map(PathBuf::from);
+        }
+        if buf.len() >= 32 * 1024 {
+            return None;
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+}
+
 fn resolve_provider_icon_path() -> Option<String> {
+    if let Some(dll_dir) = resolve_dll_dir() {
+        let candidate = dll_dir.join("assets").join("provider.ico");
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
     let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, Default::default(), None).ok()? };
     let base = unsafe { raw.to_string().ok() };
     unsafe {
@@ -162,18 +211,22 @@ fn child_state_enabled(index: usize, states: &ipc::MenuStates) -> bool {
 
 #[implement(IExplorerCommand)]
 struct RootExplorerCommand {
+    profile: MenuProfile,
     _ref: DllRef,
 }
 
 impl RootExplorerCommand {
-    fn new() -> Self {
-        Self { _ref: DllRef::new() }
+    fn new(profile: MenuProfile) -> Self {
+        Self {
+            profile,
+            _ref: DllRef::new(),
+        }
     }
 }
 
 impl IExplorerCommand_Impl for RootExplorerCommand_Impl {
     fn GetTitle(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
-        alloc_co_wide("飞牛同步")
+        alloc_co_wide(self.profile.root_title)
     }
 
     fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
@@ -188,7 +241,7 @@ impl IExplorerCommand_Impl for RootExplorerCommand_Impl {
     }
 
     fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
-        Ok(CLSID_TRIM_SYNC_MENU)
+        Ok(self.profile.canonical_clsid)
     }
 
     fn GetState(
@@ -200,7 +253,7 @@ impl IExplorerCommand_Impl for RootExplorerCommand_Impl {
         if files.is_empty() {
             return Ok(ECS_HIDDEN.0 as u32);
         }
-        let Some(states) = ipc::query_menu_states_cached(&files) else {
+        let Some(states) = ipc::query_menu_states_cached_on(self.profile.pipe_name, &files) else {
             return Ok(ECS_HIDDEN.0 as u32);
         };
         if states.any_enabled() {
@@ -223,20 +276,22 @@ impl IExplorerCommand_Impl for RootExplorerCommand_Impl {
     }
 
     fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
-        Ok(EnumExplorerCommand::new(0).into())
+        Ok(EnumExplorerCommand::new(0, self.profile).into())
     }
 }
 
 #[implement(IExplorerCommand)]
 struct ChildExplorerCommand {
     index: usize,
+    profile: MenuProfile,
     _ref: DllRef,
 }
 
 impl ChildExplorerCommand {
-    fn new(index: usize) -> Self {
+    fn new(index: usize, profile: MenuProfile) -> Self {
         Self {
             index,
+            profile,
             _ref: DllRef::new(),
         }
     }
@@ -275,7 +330,7 @@ impl IExplorerCommand_Impl for ChildExplorerCommand_Impl {
         if files.is_empty() {
             return Ok(ECS_HIDDEN.0 as u32);
         }
-        let Some(states) = ipc::query_menu_states_cached(&files) else {
+        let Some(states) = ipc::query_menu_states_cached_on(self.profile.pipe_name, &files) else {
             return Ok(ECS_HIDDEN.0 as u32);
         };
         if child_state_enabled(self.index, &states) {
@@ -292,7 +347,7 @@ impl IExplorerCommand_Impl for ChildExplorerCommand_Impl {
     ) -> windows::core::Result<()> {
         let files = extract_paths(psiitemarray);
         if !files.is_empty() {
-            let _ = ipc::invoke_command(self.meta().verb, &files);
+            let _ = ipc::invoke_command_on(self.profile.pipe_name, self.meta().verb, &files);
         }
         Ok(())
     }
@@ -309,13 +364,15 @@ impl IExplorerCommand_Impl for ChildExplorerCommand_Impl {
 #[implement(IEnumExplorerCommand)]
 struct EnumExplorerCommand {
     cursor: Mutex<usize>,
+    profile: MenuProfile,
     _ref: DllRef,
 }
 
 impl EnumExplorerCommand {
-    fn new(start: usize) -> Self {
+    fn new(start: usize, profile: MenuProfile) -> Self {
         Self {
             cursor: Mutex::new(start.min(CHILD_COMMANDS.len())),
+            profile,
             _ref: DllRef::new(),
         }
     }
@@ -338,7 +395,7 @@ impl IEnumExplorerCommand_Impl for EnumExplorerCommand_Impl {
         let mut fetched = 0u32;
         if let Ok(mut pos) = self.cursor.lock() {
             while fetched < celt && *pos < CHILD_COMMANDS.len() {
-                let cmd: IExplorerCommand = ChildExplorerCommand::new(*pos).into();
+                let cmd: IExplorerCommand = ChildExplorerCommand::new(*pos, self.profile).into();
                 unsafe {
                     std::ptr::write(pui_command.add(fetched as usize), Some(cmd));
                 }
@@ -382,7 +439,7 @@ impl IEnumExplorerCommand_Impl for EnumExplorerCommand_Impl {
 
     fn Clone(&self) -> windows::core::Result<IEnumExplorerCommand> {
         let pos = self.cursor.lock().map(|g| *g).unwrap_or(0);
-        Ok(EnumExplorerCommand::new(pos).into())
+        Ok(EnumExplorerCommand::new(pos, self.profile).into())
     }
 }
 
@@ -560,7 +617,7 @@ impl windows::Foundation::Collections::IIterator_Impl<StorageProviderItemPropert
 
 #[derive(Clone, Copy)]
 enum FactoryTarget {
-    ExplorerCommand,
+    ExplorerCommand(MenuProfile),
     CloudFilesHandlers,
 }
 
@@ -600,8 +657,8 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         }
         let iid = unsafe { *riid };
         match self.target {
-            FactoryTarget::ExplorerCommand => {
-                let obj: IExplorerCommand = RootExplorerCommand::new().into();
+            FactoryTarget::ExplorerCommand(profile) => {
+                let obj: IExplorerCommand = RootExplorerCommand::new(profile).into();
                 unsafe { obj.query(&iid, ppvobject).ok() }
             }
             FactoryTarget::CloudFilesHandlers => {
@@ -632,6 +689,7 @@ pub unsafe extern "system" fn DllMain(
     _lpv_reserved: *mut c_void,
 ) -> BOOL {
     if fdw_reason == DLL_PROCESS_ATTACH {
+        DLL_MODULE.store(hinst_dll.0 as isize, Ordering::Relaxed);
         let _ = DisableThreadLibraryCalls(HMODULE(hinst_dll.0));
     }
     let _ = MAX_PATH;
@@ -671,8 +729,10 @@ pub unsafe extern "system" fn DllGetClassObject(
     }
 
     let clsid = *rclsid;
-    let target = if clsid == CLSID_TRIM_SYNC_MENU || clsid == CLSID_TRIM_SYNC_MENU_TEST {
-        FactoryTarget::ExplorerCommand
+    let target = if clsid == CLSID_TRIM_SYNC_MENU {
+        FactoryTarget::ExplorerCommand(PROD_MENU_PROFILE)
+    } else if clsid == CLSID_TRIM_SYNC_MENU_TEST {
+        FactoryTarget::ExplorerCommand(TEST_MENU_PROFILE)
     } else if clsid == CLSID_CLOUD_FILES_HANDLERS || clsid == CLSID_CLOUD_FILES_HANDLERS_TEST {
         FactoryTarget::CloudFilesHandlers
     } else {
@@ -738,6 +798,9 @@ mod tests {
             let factory = IClassFactory::from_raw(factory_ptr);
             let cmd: IExplorerCommand = factory.CreateInstance(None).unwrap();
             assert_eq!(cmd.GetCanonicalName().unwrap(), CLSID_TRIM_SYNC_MENU);
+            let title_ptr = cmd.GetTitle(None).unwrap();
+            assert_eq!(title_ptr.to_string().unwrap(), "飞牛同步");
+            CoTaskMemFree(Some(title_ptr.0 as *const c_void));
             assert_eq!(cmd.GetFlags().unwrap(), ECF_HASSUBCOMMANDS.0 as u32);
 
             let enum_cmd = cmd.EnumSubCommands().unwrap();
@@ -788,7 +851,12 @@ mod tests {
                 DllGetClassObject(&CLSID_TRIM_SYNC_MENU_TEST, &IClassFactory::IID, &mut test_menu_ptr),
                 S_OK
             );
-            let _test_menu_factory = IClassFactory::from_raw(test_menu_ptr);
+            let test_menu_factory = IClassFactory::from_raw(test_menu_ptr);
+            let test_cmd: IExplorerCommand = test_menu_factory.CreateInstance(None).unwrap();
+            assert_eq!(test_cmd.GetCanonicalName().unwrap(), CLSID_TRIM_SYNC_MENU_TEST);
+            let test_title_ptr = test_cmd.GetTitle(None).unwrap();
+            assert_eq!(test_title_ptr.to_string().unwrap(), "飞牛同步 (ARM64)");
+            CoTaskMemFree(Some(test_title_ptr.0 as *const c_void));
 
             let mut test_cf_ptr: *mut c_void = std::ptr::null_mut();
             assert_eq!(

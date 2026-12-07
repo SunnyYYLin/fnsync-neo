@@ -3,6 +3,7 @@
 //! Runs directly on the main thread using blocking `GetMessageW` (0% idle CPU, zero extra
 //! helper threads, zero WebView2).
 
+use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -14,18 +15,19 @@ use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
-    GWLP_USERDATA, HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
-    WM_CREATE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW,
+    GetSystemMetrics, GetWindowLongPtrW, LoadImageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    TrackPopupMenu, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, IMAGE_ICON,
+    LR_LOADFROMFILE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
+    WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::web::{open_url_in_browser, status_label};
@@ -39,6 +41,7 @@ const IDM_STATUS_HEADER: usize = 1000;
 const IDM_OPEN_DASHBOARD: usize = 1001;
 const IDM_TOGGLE_PAUSE: usize = 1002;
 const IDM_EXIT: usize = 1003;
+const IDM_RESCAN_ALL: usize = 1004;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -125,6 +128,21 @@ impl TrayContext {
             }
         });
     }
+
+    fn rescan_all(&self) {
+        let engine = Arc::clone(&self.engine);
+        self.runtime.spawn(async move {
+            if let Ok(tasks) = engine.store().get_all_tasks() {
+                for task in tasks {
+                    if task.status != TaskStatus::Paused.as_i32() {
+                        if let Err(e) = engine.reload_task(task.id).await {
+                            tracing::warn!(task_id = task.id, "tray reload_task failed: {e}");
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
 
 impl Drop for TrayContext {
@@ -146,8 +164,12 @@ pub fn run_tray_loop(
     dashboard_url: String,
     shutdown_notify: Arc<Notify>,
 ) -> Result<(), String> {
+    let ok_icon = match load_provider_icon() {
+        Some(icon) => icon,
+        None => create_badge_icon(TrayBadge::Ok)?,
+    };
     let icons = [
-        create_badge_icon(TrayBadge::Ok)?,
+        ok_icon,
         create_badge_icon(TrayBadge::Syncing)?,
         create_badge_icon(TrayBadge::Paused)?,
         create_badge_icon(TrayBadge::Error)?,
@@ -306,7 +328,7 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_APP_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             match ev {
-                WM_LBUTTONDBLCLK => {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                     if let Err(e) = open_url_in_browser(&ctx.dashboard_url) {
                         tracing::warn!("failed to open dashboard: {e}");
                     }
@@ -325,6 +347,9 @@ unsafe extern "system" fn tray_wnd_proc(
                     if let Err(e) = open_url_in_browser(&ctx.dashboard_url) {
                         tracing::warn!("failed to open dashboard: {e}");
                     }
+                }
+                IDM_RESCAN_ALL => {
+                    ctx.rescan_all();
                 }
                 IDM_TOGGLE_PAUSE => {
                     ctx.toggle_pause_all();
@@ -359,18 +384,28 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let status_text = to_wide_null(&ctx.tooltip_text());
-    let open_text = to_wide_null("Open Web Dashboard");
+    let status_text = to_wide_null(&format!(
+        "飞牛同步 ARM64 — {}",
+        status_label(ctx.sync_status())
+    ));
+    let open_text = to_wide_null("打开控制台 (Web)");
+    let rescan_text = to_wide_null("立即同步");
     let toggle_text = to_wide_null(if ctx.paused_all.load(Ordering::Acquire) {
-        "Resume All"
+        "恢复全部同步"
     } else {
-        "Pause All"
+        "暂停全部同步"
     });
-    let exit_text = to_wide_null("Exit");
+    let exit_text = to_wide_null("退出");
 
-    let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS_HEADER, PCWSTR(status_text.as_ptr()));
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING | MF_GRAYED,
+        IDM_STATUS_HEADER,
+        PCWSTR(status_text.as_ptr()),
+    );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_DASHBOARD, PCWSTR(open_text.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, IDM_RESCAN_ALL, PCWSTR(rescan_text.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, IDM_TOGGLE_PAUSE, PCWSTR(toggle_text.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, PCWSTR(exit_text.as_ptr()));
@@ -401,7 +436,7 @@ fn shell_notify_add_or_modify(
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: TRAY_ICON_ID,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
         uCallbackMessage: WM_APP_TRAY,
         hIcon: icon,
         ..Default::default()
@@ -411,7 +446,17 @@ fn shell_notify_add_or_modify(
     nid.szTip[..copy_len].copy_from_slice(&wide_tip[..copy_len]);
     nid.szTip[copy_len] = 0;
 
-    unsafe { Shell_NotifyIconW(action, &nid) }.as_bool()
+    let ok = unsafe { Shell_NotifyIconW(action, &nid) }.as_bool();
+    if action == NIM_ADD {
+        if ok {
+            tracing::info!("system tray icon registered");
+        } else {
+            tracing::warn!(
+                "Shell_NotifyIconW(NIM_ADD) failed (no interactive taskbar on current desktop?)"
+            );
+        }
+    }
+    ok
 }
 
 fn shell_notify_delete(hwnd: HWND) -> bool {
@@ -424,25 +469,65 @@ fn shell_notify_delete(hwnd: HWND) -> bool {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) }.as_bool()
 }
 
+fn load_provider_icon() -> Option<HICON> {
+    let exe_path = std::env::current_exe().ok()?;
+    let exe_dir = exe_path.parent()?;
+    let icon_path = exe_dir.join("assets").join("provider.ico");
+    if !icon_path.is_file() {
+        return None;
+    }
+
+    let path_w: Vec<u16> = icon_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let cx_raw = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let cy_raw = unsafe { GetSystemMetrics(SM_CYSMICON) };
+    let cx = if cx_raw > 0 { cx_raw } else { 32 };
+    let cy = if cy_raw > 0 { cy_raw } else { 32 };
+
+    let handle = unsafe {
+        LoadImageW(
+            None,
+            PCWSTR(path_w.as_ptr()),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_LOADFROMFILE,
+        )
+    }
+    .ok()?;
+    if handle.is_invalid() {
+        return None;
+    }
+    Some(HICON(handle.0))
+}
+
 fn create_badge_icon(badge: TrayBadge) -> Result<HICON, String> {
-    const W: usize = 16;
-    const H: usize = 16;
+    const W: usize = 32;
+    const H: usize = 32;
     let color = badge.bgra();
     let mut pixels = vec![0u8; W * H * 4];
+    let mask_stride = W.div_ceil(16) * 2;
+    let mut mask_bits = vec![0xFFu8; mask_stride * H];
 
     for y in 0..H {
         for x in 0..W {
-            let dx = x as f32 - 7.5;
-            let dy = y as f32 - 7.5;
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
             let dist = (dx * dx + dy * dy).sqrt();
             let idx = (y * W + x) * 4;
-            if dist <= 6.5 {
+            if dist <= 13.0 {
                 // Crisp outer ring + bright core
-                if dist >= 5.2 {
+                if dist >= 10.4 {
                     pixels[idx..idx + 4].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
                 } else {
                     pixels[idx..idx + 4].copy_from_slice(&color);
                 }
+            }
+            if pixels[idx + 3] > 0 {
+                mask_bits[y * mask_stride + (x / 8)] &= !(1u8 << (7 - (x % 8)));
             }
         }
     }
@@ -460,7 +545,15 @@ fn create_badge_icon(badge: TrayBadge) -> Result<HICON, String> {
         return Err("CreateBitmap(color) failed".to_string());
     }
 
-    let mask_bmp: HBITMAP = unsafe { CreateBitmap(W as i32, H as i32, 1, 1, None) };
+    let mask_bmp: HBITMAP = unsafe {
+        CreateBitmap(
+            W as i32,
+            H as i32,
+            1,
+            1,
+            Some(mask_bits.as_ptr().cast()),
+        )
+    };
     if mask_bmp.is_invalid() {
         unsafe {
             let _ = DeleteObject(color_bmp);
@@ -485,4 +578,25 @@ fn create_badge_icon(badge: TrayBadge) -> Result<HICON, String> {
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_badge_icon_creates_valid_icons_for_all_variants() {
+        for badge in [
+            TrayBadge::Ok,
+            TrayBadge::Syncing,
+            TrayBadge::Paused,
+            TrayBadge::Error,
+        ] {
+            let icon = create_badge_icon(badge).expect("create_badge_icon should succeed");
+            assert!(!icon.is_invalid(), "HICON should be valid");
+            unsafe {
+                DestroyIcon(icon).expect("DestroyIcon should succeed");
+            }
+        }
+    }
 }

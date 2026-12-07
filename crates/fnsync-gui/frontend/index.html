@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>飞牛同步</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body theme-mode="dark">
+  <div class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar" data-tauri-drag-region>
+      <div class="brand-header" data-tauri-drag-region>
+        <svg class="brand-logo" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg" data-tauri-drag-region>
+          <rect width="40" height="40" rx="9.54526" fill="#2173DF"/>
+          <path d="M12 14.5C12 12.8431 13.3431 11.5 15 11.5H26.5C27.6046 11.5 28.5 12.3954 28.5 13.5C28.5 14.6046 27.6046 15.5 26.5 15.5H16V18.8H24.2C25.3046 18.8 26.2 19.6954 26.2 20.8C26.2 21.9046 25.3046 22.8 24.2 22.8H16V27C16 28.1046 15.1046 29 14 29C12.8954 29 12 28.1046 12 27V14.5Z" fill="white"/>
+          <circle cx="26.5" cy="26.5" r="3" fill="#7CC4FF"/>
+        </svg>
+        <h2 class="brand-title" data-tauri-drag-region>飞牛同步</h2>
+      </div>
+
+      <nav class="nav-list" data-tauri-drag-region>
+        <button class="nav-item active" data-route="task" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 3l4 4-4 4"/><path d="M20 7H4"/><path d="M8 21l-4-4 4-4"/><path d="M4 17h16"/>
+          </svg>
+          <span>同步任务</span>
+        </button>
+        <button class="nav-item" data-route="log" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>
+          </svg>
+          <span>同步日志</span>
+        </button>
+        <button class="nav-item" data-route="setting" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+          <span>设置</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="btnSidebarCreateTask" class="create-task-link" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/>
+          </svg>
+          <span>创建同步任务</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Content Column -->
+    <div class="content-column">
+      <header class="page-header">
+        <div id="headerLeft" class="header-left" data-tauri-drag-region>
+          <h1 id="headerTitle" class="page-title" data-tauri-drag-region>同步任务</h1>
+          <div id="logToolbar" class="log-toolbar hidden">
+            <div class="log-filters">
+              <select id="logTaskFilter" class="select sm" style="width:128px;"></select>
+              <select id="logStatusFilter" class="select sm" style="width:92px;">
+                <option value="">全部状态</option>
+                <option value="1">成功</option>
+                <option value="0">失败</option>
+              </select>
+              <select id="logActionFilter" class="select sm" style="width:104px;">
+                <option value="">全部事件</option>
+                <option value="1">上传</option>
+                <option value="2">下载</option>
+                <option value="3">删除</option>
+                <option value="4">重命名</option>
+                <option value="5">同步异常</option>
+                <option value="6">云端占位</option>
+                <option value="7">移动</option>
+              </select>
+              <input id="logKeywordInput" class="input sm" style="width:150px;" placeholder="搜索文件名称" />
+            </div>
+            <button id="btnClearLogs" class="icon-btn danger" type="button" title="清空所有日志">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="header-right">
+          <div id="speedPill" class="speed-pill hidden">
+            <span class="speed-up">↑ <span id="speedUpText">0 B/s</span></span>
+            <span class="speed-down">↓ <span id="speedDownText">0 B/s</span></span>
+          </div>
+          <div class="header-divider"></div>
+          <div class="caption-controls">
+            <button id="btnWinMinimize" class="win-btn" type="button" title="最小化">
+              <svg width="10" height="10" viewBox="0 0 10 10"><line x1="0" y1="5" x2="10" y2="5" stroke="currentColor" stroke-width="1"/></svg>
+            </button>
+            <button id="btnWinMaximize" class="win-btn" type="button" title="最大化">
+              <svg id="iconWinMaximize" width="10" height="10" viewBox="0 0 10 10" fill="none">
+                <rect x="0.5" y="0.5" width="9" height="9" stroke="currentColor" stroke-width="1"/>
+              </svg>
+              <svg id="iconWinRestore" class="hidden" width="10" height="10" viewBox="0 0 10 10" fill="none">
+                <rect x="0.5" y="2.5" width="7" height="7" stroke="currentColor" stroke-width="1"/>
+                <path d="M2.5 2.5V0.5H9.5V7.5H7.5" stroke="currentColor" stroke-width="1"/>
+              </svg>
+            </button>
+            <button id="btnWinClose" class="win-btn win-close" type="button" title="关闭">
+              <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 1L9 9M9 1L1 9" stroke="currentColor" stroke-width="1.2"/></svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div id="offlineBanner" class="offline-banner hidden">
+        <div class="offline-banner-left">
+          <span>守护进程未连接，请确认 `fnsync-app.exe` 正在运行。</span>
+          <span id="offlineDaemonUrl" class="nas-meta"></span>
+        </div>
+        <button id="btnRetryDaemon" class="btn sm" type="button">重新连接</button>
+      </div>
+
+      <main class="route-body">
+        <section id="view-task"></section>
+        <section id="view-log" class="hidden"></section>
+        <section id="view-setting" class="hidden"></section>
+      </main>
+    </div>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div id="toastStack" class="toast-stack"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

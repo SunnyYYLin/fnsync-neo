@@ -4,6 +4,7 @@
 //! helper threads, zero WebView2).
 
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -14,20 +15,21 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, LoadImageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, LoadImageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
     TrackPopupMenu, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, IMAGE_ICON,
     LR_LOADFROMFILE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
-    WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP,
+    WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::web::{open_url_in_browser, status_label};
@@ -42,6 +44,39 @@ const IDM_OPEN_DASHBOARD: usize = 1001;
 const IDM_TOGGLE_PAUSE: usize = 1002;
 const IDM_EXIT: usize = 1003;
 const IDM_RESCAN_ALL: usize = 1004;
+const IDM_OPEN_GUI: usize = 1005;
+
+/// Brings an already-open `fnsync-gui` window to the foreground, launches `<exe_dir>\fnsync-gui.exe`
+/// if present, or falls back to opening the Web Dashboard in the default browser.
+pub fn open_gui_or_dashboard(dashboard_url: &str) -> Result<(), String> {
+    let title_w = to_wide_null("飞牛同步");
+    if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) } {
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            return Ok(());
+        }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let gui_exe = exe_dir.join("fnsync-gui.exe");
+            if gui_exe.is_file() {
+                std::process::Command::new(&gui_exe)
+                    .args(["--daemon-url", dashboard_url])
+                    .creation_flags(CREATE_NO_WINDOW.0)
+                    .spawn()
+                    .map(|_child| ())
+                    .map_err(|e| format!("failed to launch {}: {e}", gui_exe.display()))?;
+                return Ok(());
+            }
+        }
+    }
+
+    open_url_in_browser(dashboard_url)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -329,8 +364,8 @@ unsafe extern "system" fn tray_wnd_proc(
             let ev = (lparam.0 & 0xFFFF) as u32;
             match ev {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                    if let Err(e) = open_url_in_browser(&ctx.dashboard_url) {
-                        tracing::warn!("failed to open dashboard: {e}");
+                    if let Err(e) = open_gui_or_dashboard(&ctx.dashboard_url) {
+                        tracing::warn!("failed to open GUI or dashboard: {e}");
                     }
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -343,6 +378,11 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_COMMAND => {
             let cmd = wparam.0 & 0xFFFF;
             match cmd {
+                IDM_OPEN_GUI => {
+                    if let Err(e) = open_gui_or_dashboard(&ctx.dashboard_url) {
+                        tracing::warn!("failed to open GUI or dashboard: {e}");
+                    }
+                }
                 IDM_OPEN_DASHBOARD => {
                     if let Err(e) = open_url_in_browser(&ctx.dashboard_url) {
                         tracing::warn!("failed to open dashboard: {e}");
@@ -388,7 +428,8 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
         "飞牛同步 ARM64 — {}",
         status_label(ctx.sync_status())
     ));
-    let open_text = to_wide_null("打开控制台 (Web)");
+    let open_gui_text = to_wide_null("打开主界面");
+    let open_dashboard_text = to_wide_null("打开 Web 控制台");
     let rescan_text = to_wide_null("立即同步");
     let toggle_text = to_wide_null(if ctx.paused_all.load(Ordering::Acquire) {
         "恢复全部同步"
@@ -404,7 +445,13 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
         PCWSTR(status_text.as_ptr()),
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_DASHBOARD, PCWSTR(open_text.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, PCWSTR(open_gui_text.as_ptr()));
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        IDM_OPEN_DASHBOARD,
+        PCWSTR(open_dashboard_text.as_ptr()),
+    );
     let _ = AppendMenuW(menu, MF_STRING, IDM_RESCAN_ALL, PCWSTR(rescan_text.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, IDM_TOGGLE_PAUSE, PCWSTR(toggle_text.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());

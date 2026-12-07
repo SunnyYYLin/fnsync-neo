@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode};
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -94,12 +96,15 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(serve_index))
         .route("/api/health", get(get_health))
+        .route("/api/system/info", get(get_system_info))
         .route("/api/status", get(get_status))
         .route("/api/events", get(sse_events))
         .route("/api/login", post(post_login))
         .route("/api/login/verify-2fa", post(post_verify_2fa))
         .route("/api/logout", post(post_logout))
         .route("/api/accounts", get(get_accounts))
+        .route("/api/accounts/oauth", post(post_accounts_oauth))
+        .route("/api/accounts/:id/connection", put(put_account_connection))
         .route("/api/nas/ls", get(get_nas_ls))
         .route("/api/nas/mkdir", post(post_nas_mkdir))
         .route("/api/local/ls", get(get_local_ls))
@@ -117,7 +122,79 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tasks/:id/remote-folders", get(get_task_remote_folders))
         .route("/api/logs", get(get_logs).delete(delete_logs))
         .route("/api/settings", get(get_settings).put(put_settings))
+        .layer(middleware::from_fn(loopback_cors_middleware))
         .with_state(state)
+}
+
+fn is_allowed_cors_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if matches!(
+        trimmed,
+        "http://tauri.localhost" | "https://tauri.localhost" | "tauri://localhost"
+    ) {
+        return true;
+    }
+    for prefix in [
+        "http://127.0.0.1",
+        "https://127.0.0.1",
+        "http://localhost",
+        "https://localhost",
+        "http://[::1]",
+        "https://[::1]",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return true;
+            }
+            if let Some(port_str) = rest.strip_prefix(':') {
+                return !port_str.is_empty() && port_str.parse::<u16>().is_ok();
+            }
+        }
+    }
+    false
+}
+
+fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin_header: Option<&HeaderValue>) {
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    match origin_header {
+        Some(val) => {
+            if let Ok(s) = val.to_str() {
+                if is_allowed_cors_origin(s) {
+                    if let Ok(echoed) = HeaderValue::from_str(s.trim()) {
+                        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, echoed);
+                    }
+                }
+            }
+        }
+        None => {
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static("*"),
+            );
+        }
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type"),
+    );
+}
+
+async fn loopback_cors_middleware(req: Request, next: Next) -> Response {
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    if req.method() == Method::OPTIONS {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NO_CONTENT;
+        apply_cors_headers(resp.headers_mut(), origin.as_ref());
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    apply_cors_headers(resp.headers_mut(), origin.as_ref());
+    resp
 }
 
 /// Binds `127.0.0.1:<port>` and returns the bound [`SocketAddr`] and server future.
@@ -266,6 +343,23 @@ async fn get_health(State(state): State<AppState>) -> Json<Value> {
         "pipe_name": state.config.pipe_name,
         "data_dir": state.config.data_dir,
         "dashboard_url": state.dashboard_url(),
+    }))
+}
+
+async fn get_system_info(State(state): State<AppState>) -> Json<Value> {
+    let port = state
+        .bind_addr
+        .get()
+        .map(|addr| addr.port())
+        .unwrap_or(state.config.port);
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "arch": std::env::consts::ARCH,
+        "data_dir": state.config.data_dir,
+        "log_path": state.config.log_path(),
+        "port": port,
+        "pipe_name": state.config.pipe_name,
+        "isolated": state.config.isolated,
     }))
 }
 
@@ -867,6 +961,205 @@ async fn get_accounts(State(state): State<AppState>) -> Result<Json<Vec<AccountV
     Ok(Json(rows.into_iter().map(AccountView::from).collect()))
 }
 
+#[derive(Deserialize)]
+struct OauthAccountRequest {
+    conn_type: String,
+    address: String,
+    token: String,
+    secret: String,
+    long_token: String,
+    #[serde(default)]
+    cookie: String,
+    uid: u64,
+    username: String,
+    machine_id: String,
+    #[serde(default)]
+    nas_name: Option<String>,
+}
+
+async fn post_accounts_oauth(
+    State(state): State<AppState>,
+    Json(req): Json<OauthAccountRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let conn_type: ConnType = req
+        .conn_type
+        .trim()
+        .parse()
+        .map_err(|_| ApiError::bad_request(format!("invalid conn_type: {}", req.conn_type)))?;
+    if conn_type == ConnType::FnId {
+        return Err(ApiError::from_core(CoreError::UnsupportedFnConnect));
+    }
+
+    let raw_addr = req.address.trim();
+    let username = req.username.trim();
+    let machine_id = req.machine_id.trim();
+    if raw_addr.is_empty()
+        || username.is_empty()
+        || req.token.trim().is_empty()
+        || machine_id.is_empty()
+    {
+        return Err(ApiError::bad_request(
+            "address, username, token, and machine_id are required",
+        ));
+    }
+
+    let use_tls = state
+        .store
+        .get_setting("use_tls")
+        .ok()
+        .flatten()
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let (normalized_addr, _, _) =
+        resolve_direct_target(raw_addr, use_tls).map_err(ApiError::from_core)?;
+
+    let existing = match state
+        .store
+        .get_nas_account_by_nas_id(machine_id)
+        .map_err(ApiError::from_core)?
+    {
+        Some(acc) => Some(acc),
+        None => match state
+            .store
+            .get_nas_account_by_address_and_username(&normalized_addr, username)
+            .map_err(ApiError::from_core)?
+        {
+            Some(acc) => Some(acc),
+            None if raw_addr != normalized_addr => state
+                .store
+                .get_nas_account_by_address_and_username(raw_addr, username)
+                .map_err(ApiError::from_core)?,
+            None => None,
+        },
+    };
+
+    let acc_id = if let Some(acc) = existing {
+        state
+            .store
+            .update_nas_account_by_auth(
+                acc.id,
+                username,
+                req.token.trim(),
+                req.long_token.trim(),
+                req.secret.trim(),
+                req.cookie.trim(),
+            )
+            .map_err(ApiError::from_core)?;
+        state
+            .store
+            .update_nas_conn_type(acc.id, conn_type.as_str(), &normalized_addr)
+            .map_err(ApiError::from_core)?;
+        if let Some(client) = state.nas_clients.write().await.remove(&acc.id) {
+            client.close().await;
+        }
+        acc.id
+    } else {
+        let nas_name = req
+            .nas_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&normalized_addr)
+            .to_string();
+        let computer_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "FnSync-ARM64".into());
+        state
+            .store
+            .insert_nas_account(&NasAccountCreate {
+                nas_id: machine_id.to_string(),
+                uid: req.uid,
+                nas_name,
+                address: normalized_addr,
+                username: username.to_string(),
+                conn_type: conn_type.as_str().to_string(),
+                secret_data: String::new(),
+                long_token: req.long_token.trim().to_string(),
+                token: req.token.trim().to_string(),
+                failed_code: 0,
+                pub_key: String::new(),
+                secret: req.secret.trim().to_string(),
+                si: String::new(),
+                computer_name,
+                fnos_version: String::new(),
+                cookie: req.cookie.trim().to_string(),
+            })
+            .map_err(ApiError::from_core)?
+    };
+
+    let account = state
+        .store
+        .get_nas_account_by_id(acc_id)
+        .map_err(ApiError::from_core)?
+        .ok_or_else(|| ApiError::not_found("saved account missing"))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "account": AccountView::from(account),
+    })))
+}
+
+#[derive(Deserialize)]
+struct UpdateAccountConnectionRequest {
+    conn_type: String,
+    address: String,
+}
+
+async fn put_account_connection(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    Json(req): Json<UpdateAccountConnectionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let conn_type: ConnType = req
+        .conn_type
+        .trim()
+        .parse()
+        .map_err(|_| ApiError::bad_request(format!("invalid conn_type: {}", req.conn_type)))?;
+    if conn_type == ConnType::FnId {
+        return Err(ApiError::from_core(CoreError::UnsupportedFnConnect));
+    }
+
+    let raw_addr = req.address.trim();
+    if raw_addr.is_empty() {
+        return Err(ApiError::bad_request("address is required"));
+    }
+
+    let use_tls = state
+        .store
+        .get_setting("use_tls")
+        .ok()
+        .flatten()
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let (normalized_addr, _, _) =
+        resolve_direct_target(raw_addr, use_tls).map_err(ApiError::from_core)?;
+
+    state
+        .store
+        .update_nas_conn_type(id, conn_type.as_str(), &normalized_addr)
+        .map_err(ApiError::from_core)?;
+
+    if let Some(client) = state.nas_clients.write().await.remove(&id) {
+        client.close().await;
+    }
+
+    let tasks = state
+        .store
+        .get_tasks_id_and_status_by_nas_acc_id(id)
+        .map_err(ApiError::from_core)?;
+    for (task_id, status) in tasks {
+        if status != TaskStatus::Paused.as_i32() {
+            if let Err(e) = state.engine.reload_task(task_id).await {
+                tracing::warn!(
+                    task_id,
+                    acc_id = id,
+                    "reload_task after connection update failed: {e}"
+                );
+            }
+        }
+    }
+
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn get_or_connect_nas_client(
     state: &AppState,
     nas_acc_id: i64,
@@ -1094,6 +1387,7 @@ async fn get_local_ls(Query(q): Query<LocalLsQuery>) -> Result<Json<Value>, ApiE
 struct TaskView {
     #[serde(flatten)]
     task: Task,
+    nas_name: String,
     filter_rule: FilterRule,
     excluded_folders: Vec<String>,
     runtime_status: i32,
@@ -1106,8 +1400,21 @@ struct TaskView {
 
 async fn get_tasks(State(state): State<AppState>) -> Result<Json<Vec<TaskView>>, ApiError> {
     let tasks = state.store.get_all_tasks().map_err(ApiError::from_core)?;
+    let accounts = state
+        .store
+        .get_all_nas_accounts()
+        .map_err(ApiError::from_core)?;
+    let account_names: HashMap<i64, String> = accounts
+        .into_iter()
+        .map(|acc| (acc.id, acc.nas_name))
+        .collect();
+
     let mut out = Vec::with_capacity(tasks.len());
     for task in tasks {
+        let nas_name = account_names
+            .get(&task.nas_acc_id)
+            .cloned()
+            .unwrap_or_default();
         let filter_rule = state
             .store
             .get_filter_rule_by_task_id(task.id)
@@ -1122,6 +1429,7 @@ async fn get_tasks(State(state): State<AppState>) -> Result<Json<Vec<TaskView>>,
         let runtime_status = task.status;
         out.push(TaskView {
             task,
+            nas_name,
             filter_rule,
             excluded_folders,
             runtime_status,
@@ -1769,4 +2077,267 @@ fn dedup_nas_items(items: &mut Vec<NasFsItem>) {
             .cmp(&a.is_dir)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fnsync_core::Store;
+    use tempfile::TempDir;
+
+    async fn spawn_test_server() -> (TempDir, AppState, String) {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let engine = Arc::new(SyncEngine::with_store(store));
+        let config = RuntimeConfig {
+            data_dir: dir.path().to_path_buf(),
+            port: 0,
+            pipe_name: r"\\.\pipe\FnSyncWebUnitTest".to_string(),
+            isolated: true,
+            no_tray: true,
+            autostart: false,
+            open_browser: false,
+            explicit_aumid: None,
+            sync_root_prefix: None,
+        };
+        let shutdown = Arc::new(Notify::new());
+        let state = AppState::new(engine, config, shutdown);
+        let (addr, _handle) = bind_web_server(state.clone(), 0).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        (dir, state, base)
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_and_get_origin_echo_and_wildcard() {
+        let (_dir, state, base) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        for origin in [
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://localhost",
+            "http://127.0.0.1:1420",
+            "http://localhost:5173",
+        ] {
+            let preflight = client
+                .request(reqwest::Method::OPTIONS, format!("{base}/api/tasks"))
+                .header("Origin", origin)
+                .header("Access-Control-Request-Method", "POST")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                preflight
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(origin)
+            );
+            assert_eq!(
+                preflight
+                    .headers()
+                    .get("access-control-allow-methods")
+                    .and_then(|v| v.to_str().ok()),
+                Some("GET, POST, PUT, DELETE, OPTIONS")
+            );
+            assert_eq!(
+                preflight
+                    .headers()
+                    .get("access-control-allow-headers")
+                    .and_then(|v| v.to_str().ok()),
+                Some("Content-Type")
+            );
+
+            let get_resp = client
+                .get(format!("{base}/api/health"))
+                .header("Origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(get_resp.status(), StatusCode::OK);
+            assert_eq!(
+                get_resp
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(origin)
+            );
+        }
+
+        // Without Origin header, fallback to `*`.
+        let no_origin = client.get(format!("{base}/api/health")).send().await.unwrap();
+        assert_eq!(
+            no_origin
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+
+        // Untrusted origin does not receive Allow-Origin.
+        let untrusted = client
+            .get(format!("{base}/api/health"))
+            .header("Origin", "https://example.com")
+            .send()
+            .await
+            .unwrap();
+        assert!(untrusted
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+
+        state.shutdown_notify.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn system_info_returns_expected_runtime_metadata() {
+        let (dir, state, base) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        let info: Value = client
+            .get(format!("{base}/api/system/info"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(info["arch"], std::env::consts::ARCH);
+        assert_eq!(info["data_dir"], dir.path().to_string_lossy().as_ref());
+        assert_eq!(
+            info["log_path"],
+            dir.path().join("fnsync.log").to_string_lossy().as_ref()
+        );
+        assert_eq!(info["port"], state.bind_addr.get().unwrap().port());
+        assert_eq!(info["pipe_name"], r"\\.\pipe\FnSyncWebUnitTest");
+        assert_eq!(info["isolated"], true);
+
+        state.shutdown_notify.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn oauth_and_update_account_connection_cascade_to_tasks() {
+        let (dir, state, base) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        let oauth_resp = client
+            .post(format!("{base}/api/accounts/oauth"))
+            .json(&json!({
+                "conn_type": "ip",
+                "address": "127.0.0.1:5667",
+                "token": "test-tok-1",
+                "secret": "test-sec-1",
+                "long_token": "test-lt-1",
+                "cookie": "sid=abc",
+                "uid": 1000,
+                "username": "tester",
+                "machine_id": "machine-test-01",
+                "nas_name": "TestNAS"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oauth_resp.status(), StatusCode::OK);
+        let oauth_json: Value = oauth_resp.json().await.unwrap();
+        assert_eq!(oauth_json["ok"], true);
+        let acc_id = oauth_json["account"]["id"].as_i64().unwrap();
+        assert_eq!(oauth_json["account"]["nas_name"], "TestNAS");
+
+        // Upsert existing account by machine_id with updated token.
+        let oauth_upsert: Value = client
+            .post(format!("{base}/api/accounts/oauth"))
+            .json(&json!({
+                "conn_type": "ip",
+                "address": "127.0.0.1:5667",
+                "token": "test-tok-2",
+                "secret": "test-sec-2",
+                "long_token": "test-lt-2",
+                "uid": 1000,
+                "username": "tester",
+                "machine_id": "machine-test-01"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(oauth_upsert["account"]["id"], acc_id);
+
+        // Create a paused task under this account and check GET /api/tasks includes nas_name.
+        let pc_dir = dir.path().join("SyncFolder");
+        std::fs::create_dir_all(&pc_dir).unwrap();
+        let task_resp: Value = client
+            .post(format!("{base}/api/tasks"))
+            .json(&json!({
+                "name": "Docs",
+                "nas_acc_id": acc_id,
+                "mode": "bisynchronous",
+                "nas_path": "/vol1/1000/Docs",
+                "pc_path": pc_dir.to_string_lossy(),
+                "paused": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let task_id = task_resp["task"]["id"].as_i64().unwrap();
+
+        let tasks_before: Vec<Value> = client
+            .get(format!("{base}/api/tasks"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tasks_before.len(), 1);
+        assert_eq!(tasks_before[0]["nas_name"], "TestNAS");
+
+        // Update account connection type & address and verify cascade to account and task.
+        let conn_resp = client
+            .put(format!("{base}/api/accounts/{acc_id}/connection"))
+            .json(&json!({
+                "conn_type": "host",
+                "address": "nas.example.test:5667"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conn_resp.status(), StatusCode::OK);
+        let conn_json: Value = conn_resp.json().await.unwrap();
+        assert_eq!(conn_json["ok"], true);
+
+        let updated_acc = state.store.get_nas_account_by_id(acc_id).unwrap().unwrap();
+        assert_eq!(updated_acc.conn_type, "host");
+        assert_eq!(updated_acc.address, "nas.example.test:5667");
+
+        let updated_task = state.store.get_task(task_id).unwrap().unwrap();
+        assert_eq!(updated_task.conn_type, "host");
+        assert_eq!(updated_task.address, "nas.example.test:5667");
+
+        // Reject fnid and return 404 for missing account id.
+        let fnid_resp = client
+            .put(format!("{base}/api/accounts/{acc_id}/connection"))
+            .json(&json!({ "conn_type": "fnid", "address": "demo-fnid" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fnid_resp.status(), StatusCode::BAD_REQUEST);
+
+        let missing_resp = client
+            .put(format!("{base}/api/accounts/99999/connection"))
+            .json(&json!({ "conn_type": "ip", "address": "127.0.0.1:5667" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        state.shutdown_notify.notify_waiters();
+    }
 }

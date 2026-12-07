@@ -8,6 +8,7 @@ members = [
     "crates/trim-ext",
     "crates/trim-menu-ext",
     "crates/fnsync-app",
+    "crates/fnsync-gui",
 ]
 
 [workspace.package]

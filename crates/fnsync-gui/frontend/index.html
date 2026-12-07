@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body theme-mode="dark">
-  <div class="app-shell">
+  <div id="appShell" class="app-shell hidden">
     <!-- Left Navigation Rail -->
     <aside class="sidebar" data-tauri-drag-region>
       <div class="brand-header" data-tauri-drag-region>
@@ -124,6 +124,8 @@
       </main>
     </div>
   </div>
+
+  <div id="barShell" class="bar-shell hidden"></div>
 
   <div id="modalRoot"></div>
   <div id="toastStack" class="toast-stack"></div>

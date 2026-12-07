@@ -51,6 +51,64 @@
     7: "移动"
   };
 
+  const BAR_ACTION_LABEL = {
+    1: "已上传",
+    2: "已下载",
+    3: "删除",
+    4: "重命名",
+    5: "同步异常",
+    6: "云端占位",
+    7: "移动"
+  };
+
+  const FILETYPE_EXTENSIONS = [
+    ["image.png", [
+      "png", "jpg", "jpeg", "jpe", "gif", "ico", "bmp", "webp", "jfif", "svg",
+      "tif", "tiff", "heic", "heif", "dng", "cr2", "crw", "dcr", "erf", "k25",
+      "kdc", "mef", "mos", "mrw", "nef", "orf", "pef", "ptx", "raf", "raw",
+      "rw2", "sr2", "srf", "x3f", "ufo", "3fr", "arw", "cr3", "livp", "nrw", "srw"
+    ]],
+    ["video.png", [
+      "mp4", "mov", "mkv", "avi", "wmv", "flv", "rm", "rmvb", "3gp", "mpg",
+      "mpeg", "webm", "ogv", "ts", "mts", "m2ts", "m2t", "vob", "ifo", "vdr",
+      "trp", "tp", "dat", "psb", "dvr-ms", "smi", "divx", "xvid", "m4v", "f4v",
+      "asf", "qt", "3g2"
+    ]],
+    ["audio.png", [
+      "mp3", "m4a", "ogg", "wma", "ram", "wav", "aac", "opus", "amr", "flac",
+      "ape", "dff", "dsf", "aiff", "aif", "m3u", "pls", "wpl", "m4b", "m4p",
+      "ac3", "pcm", "mp1", "mp2", "mpa"
+    ]],
+    ["pdf.png", ["pdf"]],
+    ["word.png", ["doc", "docx", "pages", "odoc"]],
+    ["xlsx.png", ["xls", "xlsx", "xlt", "xlsm", "csv", "numbers", "osheet"]],
+    ["ppt.png", ["ppt", "pptx", "pps", "ppsx", "key", "oslides"]],
+    ["xmind.png", ["xmind", "mindnode"]],
+    ["txt.png", [
+      "txt", "text", "lst", "log", "nfo", "rtf", "json", "xml", "sml", "yaml",
+      "yml", "toml", "md", "markdown", "mdown", "mkdn", "js", "py", "php", "sh",
+      "erl", "ini", "conf", "patch", "diff", "srt", "ssa", "ass", "vtt", "strm",
+      "lrc", "cue"
+    ]],
+    ["zip.png", ["zip", "rar", "7z", "gz", "gzip", "bz2", "xz", "tar", "tgz", "tbz", "txz", "wim", "z", "apm"]],
+    ["iso.png", ["iso", "img", "bin", "mds", "nrg", "daa", "dmg", "vhd", "vdi", "qcow2"]],
+    ["html.png", ["html", "htm"]],
+    ["exe.png", ["exe", "msi"]],
+    ["fpk.png", ["fpk"]],
+    ["apk.png", ["apk"]],
+    ["bt.png", ["torrent", "bt"]]
+  ];
+
+  const FILETYPE_EXT_MAP = (() => {
+    const map = new Map();
+    for (const [icon, exts] of FILETYPE_EXTENSIONS) {
+      for (const ext of exts) {
+        map.set(ext, `./assets/filetypes/${icon}`);
+      }
+    }
+    return map;
+  })();
+
   const MODE_LABEL = {
     bisynchronous: "双向同步",
     uploadonly: "仅上传",
@@ -76,12 +134,17 @@
   const state = {
     daemonUrl: FALLBACK_DAEMON_URL,
     daemonOnline: true,
+    mode: "main",
     route: "task",
     themePref: localStorage.getItem("fnsync_theme") || "dark",
     tasks: [],
     accounts: [],
     status: null,
     extendedLogs: [],
+    barLogs: [],
+    barActionBusy: false,
+    barLogReloadTimer: null,
+    barTickTimer: null,
     settings: null,
     systemInfo: null,
     logs: { total: 0, list: [], page: 1, pageSize: 50, taskId: "", status: "", actionCode: "", keyword: "" },
@@ -150,6 +213,58 @@
     if (Number.isNaN(d.getTime())) return "-";
     const pad = (x) => String(x).padStart(2, "0");
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function formatRelativeTime(ms) {
+    const ts = Number(ms);
+    if (!ts || Number.isNaN(ts)) return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 60) return "刚刚";
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+    return `${Math.floor(diffSec / 86400)} 天前`;
+  }
+
+  function fileIconForName(name, isDir) {
+    if (isDir === 1 || isDir === true) {
+      return "./assets/filetypes/folder.png";
+    }
+    const raw = String(name || "").trim();
+    const dotIdx = raw.lastIndexOf(".");
+    if (dotIdx > 0 && dotIdx < raw.length - 1) {
+      const ext = raw.slice(dotIdx + 1).toLowerCase();
+      const icon = FILETYPE_EXT_MAP.get(ext);
+      if (icon) return icon;
+    }
+    return "./assets/filetypes/other.png";
+  }
+
+  function middleEllipsis(name, maxUnits = 26) {
+    const str = String(name || "");
+    const charWidth = (ch) => (ch.charCodeAt(0) > 255 ? 1.8 : 1);
+    let total = 0;
+    for (const ch of str) total += charWidth(ch);
+    if (total <= maxUnits) return str;
+
+    const chars = Array.from(str);
+    const tailUnitsTarget = Math.max(6, Math.floor(maxUnits * 0.38));
+    let tailUnits = 0;
+    let tailStart = chars.length;
+    while (tailStart > 0 && tailUnits < tailUnitsTarget) {
+      tailStart -= 1;
+      tailUnits += charWidth(chars[tailStart]);
+    }
+
+    const headUnitsTarget = Math.max(6, maxUnits - tailUnits - 2);
+    let headUnits = 0;
+    let headEnd = 0;
+    while (headEnd < tailStart && headUnits < headUnitsTarget) {
+      headUnits += charWidth(chars[headEnd]);
+      headEnd += 1;
+    }
+
+    if (headEnd >= tailStart) return str;
+    return `${chars.slice(0, headEnd).join("")}...${chars.slice(tailStart).join("")}`;
   }
 
   function isPrivateIp(address) {
@@ -229,6 +344,10 @@
     } else {
       document.body.removeAttribute("theme-mode");
     }
+    if (state.mode === "bar") {
+      renderBarView();
+      return;
+    }
     if (state.route === "task") renderTasksView();
     if (state.route === "log") renderLogsView();
     if (state.wizard) renderWizardModal();
@@ -291,8 +410,10 @@
     if (state.daemonOnline === online) return;
     state.daemonOnline = online;
     const banner = document.getElementById("offlineBanner");
-    document.getElementById("offlineDaemonUrl").textContent = state.daemonUrl;
-    banner.classList.toggle("hidden", online);
+    const urlEl = document.getElementById("offlineDaemonUrl");
+    if (urlEl) urlEl.textContent = state.daemonUrl;
+    if (banner) banner.classList.toggle("hidden", online);
+    if (state.mode === "bar") renderBarView();
   }
 
   // ---------------------------------------------------------------------------
@@ -319,22 +440,34 @@
         if (!snap) return;
         state.status = snap;
         state.extendedLogs = Array.isArray(snap.extended_logs) ? snap.extended_logs : [];
-        updateHeaderSpeed();
         syncTransferFallbackPolling();
-        if (state.route === "log") renderLogsActiveTransfers();
+        if (state.mode === "bar") {
+          renderBarView();
+        } else {
+          updateHeaderSpeed();
+          if (state.route === "log") renderLogsActiveTransfers();
+        }
       });
 
       es.addEventListener("global_status", (ev) => {
         const payload = safeParseJson(ev.data);
         if (!payload) return;
         state.status = { ...(state.status || {}), ...payload };
-        updateHeaderSpeed();
         syncTransferFallbackPolling();
-        scheduleTasksRefresh();
+        if (state.mode === "bar") {
+          renderBarView();
+        } else {
+          updateHeaderSpeed();
+          scheduleTasksRefresh();
+        }
       });
 
       es.addEventListener("task_status", () => {
-        scheduleTasksRefresh();
+        if (state.mode === "bar") {
+          loadBarData();
+        } else {
+          scheduleTasksRefresh();
+        }
       });
 
       es.addEventListener("progress", (ev) => {
@@ -342,12 +475,20 @@
         if (!payload) return;
         state.extendedLogs = Array.isArray(payload.extended_logs) ? payload.extended_logs : [];
         syncTransferFallbackPolling();
-        if (state.route === "log") renderLogsActiveTransfers();
-        if (state.route === "task") scheduleTasksRefresh(400);
+        if (state.mode === "bar") {
+          renderBarView();
+        } else {
+          if (state.route === "log") renderLogsActiveTransfers();
+          if (state.route === "task") scheduleTasksRefresh(400);
+        }
       });
 
       es.addEventListener("log_added", () => {
-        if (state.route === "log") loadLogs();
+        if (state.mode === "bar") {
+          scheduleBarLogsReload();
+        } else if (state.route === "log") {
+          loadLogs();
+        }
       });
 
       es.addEventListener("auth_expired", (ev) => {
@@ -396,9 +537,13 @@
           state.status = snap;
           state.extendedLogs = Array.isArray(snap.extended_logs) ? snap.extended_logs : [];
           state.tasks = Array.isArray(tasks) ? tasks : [];
-          updateHeaderSpeed();
-          if (state.route === "task") renderTasksView();
-          if (state.route === "log") renderLogsActiveTransfers();
+          if (state.mode === "bar") {
+            renderBarView();
+          } else {
+            updateHeaderSpeed();
+            if (state.route === "task") renderTasksView();
+            if (state.route === "log") renderLogsActiveTransfers();
+          }
           syncTransferFallbackPolling();
         } catch (_) {}
       }, 2000);
@@ -857,7 +1002,8 @@
             const act = ACTION_CODE_TEXT[item.action_code] || "传输";
             return `
               <div class="transfer-row">
-                <span class="transfer-name" title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</span>
+                <img class="log-file-icon" src="${fileIconForName(item.name, item.is_dir)}" alt="" />
+                <span class="transfer-name" title="${escapeHtml(item.path)}">${escapeHtml(middleEllipsis(item.name, 36))}</span>
                 <span class="nas-meta">${escapeHtml(act)} · ${fmtBytes(item.file_size || 0)}</span>
                 <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
                 <span style="width:36px;text-align:right;">${pct}%</span>
@@ -911,7 +1057,10 @@
                   return `
                     <tr>
                       <td>
-                        <span class="meta-clickable" data-log-path="${escapeHtml(row.path)}" title="${escapeHtml(row.path)}">${escapeHtml(row.name)}</span>
+                        <span class="log-file-cell">
+                          <img class="log-file-icon" src="${fileIconForName(row.name, row.is_dir)}" alt="" />
+                          <span class="meta-clickable" data-log-path="${escapeHtml(row.path)}" title="${escapeHtml(row.path)}">${escapeHtml(middleEllipsis(row.name, 34))}</span>
+                        </span>
                       </td>
                       <td title="${escapeHtml(taskName)}">${escapeHtml(taskName)}</td>
                       <td>${fmtTime(row.created_at)}</td>
@@ -2556,6 +2705,245 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Tray Flyout (/bar-page, 400 x 516)
+  // ---------------------------------------------------------------------------
+
+  function scheduleBarLogsReload(delay = 220) {
+    clearTimeout(state.barLogReloadTimer);
+    state.barLogReloadTimer = setTimeout(async () => {
+      try {
+        const resp = await api("/api/logs?page=1&page_size=50");
+        state.barLogs = Array.isArray(resp?.list) ? resp.list : [];
+        if (state.mode === "bar") renderBarView();
+      } catch (_) {}
+    }, delay);
+  }
+
+  async function loadBarData() {
+    try {
+      const [snap, logsResp] = await Promise.all([
+        api("/api/status"),
+        api("/api/logs?page=1&page_size=50")
+      ]);
+      state.status = snap;
+      state.extendedLogs = Array.isArray(snap?.extended_logs) ? snap.extended_logs : [];
+      state.barLogs = Array.isArray(logsResp?.list) ? logsResp.list : [];
+      syncTransferFallbackPolling();
+    } catch (_) {}
+    if (state.mode === "bar") renderBarView();
+  }
+
+  function barStatusVisual(snap) {
+    if (!state.daemonOnline) {
+      return {
+        label: "未连接守护进程",
+        cls: "err",
+        icon: `<svg viewBox="0 0 24 24" fill="#FF0420"><circle cx="12" cy="12" r="10"/><line x1="12" y1="7" x2="12" y2="13" stroke="white" stroke-width="2.4" stroke-linecap="round"/><circle cx="12" cy="16.5" r="1.3" fill="white"/></svg>`,
+        showSpeeds: false,
+        quickAction: null
+      };
+    }
+
+    const totalStatus = Number(snap?.total_status ?? 0);
+    if (totalStatus === 1) {
+      return {
+        label: "同步中",
+        cls: "",
+        icon: `<svg class="spin" viewBox="0 0 24 24" fill="none" stroke="#2173DF" stroke-width="2.4"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`,
+        showSpeeds: true,
+        quickAction: { kind: "pause", label: "暂停任务" }
+      };
+    }
+    if (totalStatus === 8) {
+      return {
+        label: "正在连接...",
+        cls: "",
+        icon: `<svg class="spin" viewBox="0 0 24 24" fill="none" stroke="#2173DF" stroke-width="2.4"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`,
+        showSpeeds: false,
+        quickAction: null
+      };
+    }
+    if (totalStatus === 3 || snap?.paused_all) {
+      return {
+        label: "已暂停",
+        cls: "muted",
+        icon: `<svg viewBox="0 0 24 24" fill="#8496AE"><circle cx="12" cy="12" r="10"/><rect x="9" y="8" width="2.2" height="8" fill="white"/><rect x="12.8" y="8" width="2.2" height="8" fill="white"/></svg>`,
+        showSpeeds: false,
+        quickAction: { kind: "resume", label: "继续" }
+      };
+    }
+    if ([5, 6, 7, 9].includes(totalStatus)) {
+      return {
+        label: "同步异常",
+        cls: "err",
+        icon: `<svg viewBox="0 0 24 24" fill="#FF0420"><circle cx="12" cy="12" r="10"/><line x1="12" y1="7" x2="12" y2="13" stroke="white" stroke-width="2.4" stroke-linecap="round"/><circle cx="12" cy="16.5" r="1.3" fill="white"/></svg>`,
+        showSpeeds: false,
+        quickAction: null
+      };
+    }
+    if (totalStatus === 2) {
+      return {
+        label: "同步完成",
+        cls: "",
+        icon: `<svg viewBox="0 0 24 24" fill="#5BA85A"><circle cx="12" cy="12" r="10"/><path d="M7.5 12.2l3 3 6-6" stroke="white" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+        showSpeeds: false,
+        quickAction: null
+      };
+    }
+    return {
+      label: "暂无同步任务",
+      cls: "muted",
+      icon: `<svg viewBox="0 0 24 24" fill="#8496AE"><circle cx="12" cy="12" r="10"/><path d="M8.5 13.5h7a2.5 2.5 0 0 0 .3-4.98 3.5 3.5 0 0 0-6.7-.9A2.8 2.8 0 0 0 8.5 13.5z" fill="white"/></svg>`,
+      showSpeeds: false,
+      quickAction: null
+    };
+  }
+
+  async function handleBarQuickAction(kind) {
+    if (state.barActionBusy) return;
+    state.barActionBusy = true;
+    renderBarView();
+    try {
+      if (kind === "pause") {
+        await api("/api/tasks/pause-all", { method: "POST" });
+      } else if (kind === "resume") {
+        await api("/api/tasks/resume-all", { method: "POST" });
+      }
+      await loadBarData();
+    } catch (err) {
+      showToast(err.message || String(err), "err");
+    } finally {
+      state.barActionBusy = false;
+      if (state.mode === "bar") renderBarView();
+    }
+  }
+
+  function renderBarView() {
+    const host = document.getElementById("barShell");
+    if (!host) return;
+
+    const snap = state.status || {};
+    const vis = barStatusVisual(snap);
+    const traffic = snap.traffic || { tx: 0, rx: 0 };
+
+    const activeHtml = state.extendedLogs
+      .map((item) => {
+        const pct = Math.max(0, Math.min(100, Math.round((Number(item.progress) || 0) * 100)));
+        const actLabel = Number(item.action_code) === 2 ? "下载中" : "上传中";
+        const subText = pct <= 0 ? "准备中..." : `${actLabel} ${pct}%`;
+        return `
+          <div class="bar-item">
+            <img class="bar-item-icon" src="${fileIconForName(item.name, item.is_dir)}" alt="" />
+            <div class="bar-item-main">
+              <button class="bar-item-name" data-bar-path="${escapeHtml(item.path)}" title="${escapeHtml(item.path)}" type="button">${escapeHtml(middleEllipsis(item.name, 26))}</button>
+              <div class="bar-progress-row">
+                <div class="bar-progress-track"><div class="bar-progress-fill" style="width:${pct}%"></div></div>
+                <span class="bar-item-sub">${escapeHtml(subText)}</span>
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    const recentHtml = state.barLogs
+      .map((row) => {
+        const isErr = Number(row.status) === 0 || Number(row.action_code) === 5;
+        const actLabel = isErr ? "失败" : BAR_ACTION_LABEL[row.action_code] || "已完成";
+        const relTime = formatRelativeTime(row.created_at);
+        return `
+          <div class="bar-item">
+            <img class="bar-item-icon" src="${fileIconForName(row.name, row.is_dir)}" alt="" />
+            <div class="bar-item-main">
+              <button class="bar-item-name" data-bar-path="${escapeHtml(row.path)}" title="${escapeHtml(row.path)}" type="button">${escapeHtml(middleEllipsis(row.name, 25))}</button>
+              <div class="bar-item-sub">
+                <span class="bar-item-action ${isErr ? "err" : ""}">${escapeHtml(actLabel)}</span>
+              </div>
+            </div>
+            <div class="bar-item-time" title="${escapeHtml(fmtTime(row.created_at))}">${escapeHtml(relTime)}</div>
+          </div>
+        `;
+      })
+      .join("");
+
+    let bodyContent = activeHtml + recentHtml;
+    if (!bodyContent) {
+      const emptyImg = isDarkTheme() ? "./assets/NoDataDark.png" : "./assets/NoDataLight.png";
+      const emptyText = Number(snap?.total_status ?? 0) === 0 ? "暂无同步任务" : "暂无同步记录";
+      bodyContent = `
+        <div class="bar-empty">
+          <img src="${emptyImg}" alt="${emptyText}" />
+          <span>${emptyText}</span>
+        </div>
+      `;
+    }
+
+    const quickBtnHtml = vis.quickAction
+      ? `<button id="btnBarQuick" class="bar-quick-btn" type="button" ${state.barActionBusy ? "disabled" : ""}>
+          ${
+            vis.quickAction.kind === "pause"
+              ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="2" height="6" fill="currentColor"/><rect x="13" y="9" width="2" height="6" fill="currentColor"/></svg>`
+              : `<svg viewBox="0 0 24 24" fill="currentColor"><polygon points="7,5 19,12 7,19"/></svg>`
+          }
+          <span>${escapeHtml(vis.quickAction.label)}</span>
+        </button>`
+      : "";
+
+    host.innerHTML = `
+      <header class="bar-header">
+        <div class="bar-status-wrap">
+          <span class="bar-status-icon">${vis.icon}</span>
+          <div class="bar-status-info">
+            <span class="bar-status-title ${vis.cls}">${escapeHtml(vis.label)}</span>
+            ${
+              vis.showSpeeds
+                ? `<div class="bar-speeds">
+                    <div class="bar-speed-row"><span class="speed-up">↑</span><span>${escapeHtml(fmtSpeed(traffic.tx || 0))}</span></div>
+                    <div class="bar-speed-row"><span class="speed-down">↓</span><span>${escapeHtml(fmtSpeed(traffic.rx || 0))}</span></div>
+                  </div>`
+                : ""
+            }
+          </div>
+        </div>
+        ${quickBtnHtml}
+      </header>
+      <main class="bar-body">${bodyContent}</main>
+      <footer class="bar-footer">
+        <div class="bar-footer-left">
+          <button id="btnBarSettings" class="bar-footer-link" type="button">设置</button>
+          <span class="bar-footer-sep"></span>
+          <button id="btnBarOpenApp" class="bar-footer-link" type="button">打开应用</button>
+        </div>
+        <button id="btnBarQuit" class="bar-footer-link danger" type="button">退出</button>
+      </footer>
+    `;
+
+    const quickBtn = document.getElementById("btnBarQuick");
+    if (quickBtn && vis.quickAction) {
+      quickBtn.onclick = () => handleBarQuickAction(vis.quickAction.kind);
+    }
+
+    host.querySelectorAll("[data-bar-path]").forEach((el) => {
+      el.onclick = () => revealPath(el.dataset.barPath);
+    });
+
+    document.getElementById("btnBarSettings").onclick = () => {
+      tauriInvoke("open_main_gui", { tab: "setting" }).catch((e) => showToast(e.message || String(e), "err"));
+    };
+
+    document.getElementById("btnBarOpenApp").onclick = () => {
+      tauriInvoke("open_main_gui", { tab: "task" }).catch((e) => showToast(e.message || String(e), "err"));
+    };
+
+    document.getElementById("btnBarQuit").onclick = async () => {
+      try {
+        await api("/api/system/quit", { method: "POST" });
+      } catch (_) {}
+      tauriInvoke("window_close").catch(() => window.close());
+    };
+  }
+
+  // ---------------------------------------------------------------------------
   // Window Controls & Initialization
   // ---------------------------------------------------------------------------
 
@@ -2645,18 +3033,76 @@
   }
 
   async function bootstrap() {
-    applyTheme(state.themePref);
-    bindGlobalUiEvents();
+    let initialTab = null;
 
     if (hasTauri()) {
       try {
-        const url = await tauriInvoke("get_daemon_url");
-        if (url) state.daemonUrl = url.replace(/\/+$/, "");
+        const cfg = await tauriInvoke("get_launch_config");
+        if (cfg) {
+          if (cfg.daemon_url) state.daemonUrl = String(cfg.daemon_url).replace(/\/+$/, "");
+          if (cfg.mode === "bar") state.mode = "bar";
+          if (cfg.initial_tab) initialTab = String(cfg.initial_tab).trim();
+        }
+      } catch (_) {
+        try {
+          const url = await tauriInvoke("get_daemon_url");
+          if (url) state.daemonUrl = url.replace(/\/+$/, "");
+        } catch (_) {}
+      }
+    } else {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("mode") === "bar") state.mode = "bar";
+      if (params.get("tab")) initialTab = params.get("tab");
+    }
+
+    const appShell = document.getElementById("appShell");
+    const barShell = document.getElementById("barShell");
+    if (appShell) appShell.classList.toggle("hidden", state.mode === "bar");
+    if (barShell) barShell.classList.toggle("hidden", state.mode !== "bar");
+
+    applyTheme(state.themePref);
+
+    if (state.mode === "bar") {
+      if (window.matchMedia) {
+        window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+          if (state.themePref === "system") applyTheme("system");
+        });
+      }
+      window.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          tauriInvoke("window_close").catch(() => window.close());
+        }
+      });
+
+      renderBarView();
+      try {
+        const settings = await api("/api/settings");
+        state.settings = settings;
+        if (settings?.settings?.theme && ["system", "dark", "light"].includes(settings.settings.theme)) {
+          applyTheme(settings.settings.theme);
+        }
       } catch (_) {}
+      await loadBarData();
+      state.barTickTimer = setInterval(() => {
+        if (state.mode === "bar") renderBarView();
+      }, 60000);
+      connectSse();
+      return;
+    }
+
+    bindGlobalUiEvents();
+    if (hasTauri()) {
       syncMaximizeIcon();
     }
 
-    await loadTasksAndAccounts();
+    const targetTab = ["task", "log", "setting"].includes(initialTab) ? initialTab : "task";
+    if (targetTab !== "task") {
+      await loadTasksAndAccounts();
+      switchRoute(targetTab);
+    } else {
+      await loadTasksAndAccounts();
+    }
+
     try {
       const settings = await api("/api/settings");
       state.settings = settings;

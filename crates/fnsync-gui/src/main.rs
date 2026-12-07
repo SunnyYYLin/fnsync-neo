@@ -1,37 +1,59 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::json;
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    Emitter, Manager, PhysicalPosition, Position, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, HANDLE, HWND,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, HANDLE, HWND, LPARAM, POINT,
+    RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, CREATE_NO_WINDOW};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, ShellExecuteW,
     FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
+    FindWindowW, GetCursorPos, PostMessageW, SetForegroundWindow, ShowWindow,
+    SystemParametersInfoW, SPI_GETWORKAREA, SW_RESTORE, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE,
 };
 
 const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:18765";
-const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\FnSyncArm64GuiSingleInstance";
+const MAIN_SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\FnSyncArm64GuiSingleInstance";
+const BAR_SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\FnSyncArm64BarSingleInstance";
 const MAIN_WINDOW_TITLE: &str = "飞牛同步";
+const BAR_WINDOW_TITLE: &str = "飞牛同步状态";
 const OAUTH_WINDOW_LABEL: &str = "oauth";
 const OAUTH_WINDOW_TITLE: &str = "飞牛 NAS 登录授权";
+const BAR_WINDOW_WIDTH: f64 = 400.0;
+const BAR_WINDOW_HEIGHT: f64 = 516.0;
 
-struct DaemonUrlState(String);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LaunchConfig {
+    pub daemon_url: String,
+    pub mode: String,
+    pub initial_tab: Option<String>,
+    pub anchor_x: Option<i32>,
+    pub anchor_y: Option<i32>,
+}
 
 struct OauthSubmitFlag(Arc<AtomicBool>);
 
@@ -51,6 +73,80 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Parses `--mode`, `--daemon-url`, `--tab`, `--anchor-x`, `--anchor-y` from CLI arguments.
+pub fn parse_launch_config_from_args<I, S>(args: I) -> LaunchConfig
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter().skip(1);
+    let mut raw_url: Option<String> = None;
+    let mut raw_mode: Option<String> = None;
+    let mut raw_tab: Option<String> = None;
+    let mut anchor_x: Option<i32> = None;
+    let mut anchor_y: Option<i32> = None;
+
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == "--daemon-url" {
+            if let Some(val) = iter.next() {
+                raw_url = Some(val.as_ref().to_string());
+            }
+        } else if let Some(val) = s.strip_prefix("--daemon-url=") {
+            raw_url = Some(val.to_string());
+        } else if s == "--mode" {
+            if let Some(val) = iter.next() {
+                raw_mode = Some(val.as_ref().to_string());
+            }
+        } else if let Some(val) = s.strip_prefix("--mode=") {
+            raw_mode = Some(val.to_string());
+        } else if s == "--tab" {
+            if let Some(val) = iter.next() {
+                raw_tab = Some(val.as_ref().to_string());
+            }
+        } else if let Some(val) = s.strip_prefix("--tab=") {
+            raw_tab = Some(val.to_string());
+        } else if s == "--anchor-x" {
+            if let Some(val) = iter.next() {
+                anchor_x = val.as_ref().trim().parse::<i32>().ok();
+            }
+        } else if let Some(val) = s.strip_prefix("--anchor-x=") {
+            anchor_x = val.trim().parse::<i32>().ok();
+        } else if s == "--anchor-y" {
+            if let Some(val) = iter.next() {
+                anchor_y = val.as_ref().trim().parse::<i32>().ok();
+            }
+        } else if let Some(val) = s.strip_prefix("--anchor-y=") {
+            anchor_y = val.trim().parse::<i32>().ok();
+        }
+    }
+
+    let daemon_url = raw_url
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_DAEMON_URL.to_string());
+
+    let mode = match raw_mode
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("bar") => "bar".to_string(),
+        _ => "main".to_string(),
+    };
+
+    let initial_tab = raw_tab
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    LaunchConfig {
+        daemon_url,
+        mode,
+        initial_tab,
+        anchor_x,
+        anchor_y,
+    }
+}
+
 /// Parses `--daemon-url <url>` or `--daemon-url=<url>` from CLI arguments,
 /// falling back to `http://127.0.0.1:18765` and trimming trailing `/`.
 pub fn parse_daemon_url_from_args<I, S>(args: I) -> String
@@ -58,22 +154,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut iter = args.into_iter().skip(1);
-    let mut raw: Option<String> = None;
-    while let Some(arg) = iter.next() {
-        let s = arg.as_ref();
-        if s == "--daemon-url" {
-            if let Some(val) = iter.next() {
-                raw = Some(val.as_ref().to_string());
-            }
-        } else if let Some(val) = s.strip_prefix("--daemon-url=") {
-            raw = Some(val.to_string());
-        }
-    }
-    let chosen = raw
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty());
-    chosen.unwrap_or_else(|| DEFAULT_DAEMON_URL.to_string())
+    parse_launch_config_from_args(args).daemon_url
 }
 
 /// Validates that a URL uses `http://` or `https://` and has a non-empty host.
@@ -100,26 +181,70 @@ pub fn validate_http_url(url: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn acquire_single_instance_or_activate() -> Option<SingleInstanceGuard> {
-    let mutex_name = to_wide_null(SINGLE_INSTANCE_MUTEX_NAME);
+fn acquire_single_instance(mode: &str) -> Option<SingleInstanceGuard> {
+    let (mutex_str, window_title, is_bar) = if mode == "bar" {
+        (BAR_SINGLE_INSTANCE_MUTEX_NAME, BAR_WINDOW_TITLE, true)
+    } else {
+        (MAIN_SINGLE_INSTANCE_MUTEX_NAME, MAIN_WINDOW_TITLE, false)
+    };
+    let mutex_name = to_wide_null(mutex_str);
     let handle = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) }.ok()?;
     let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if already_exists {
         unsafe {
             let _ = CloseHandle(handle);
         }
-        let title_w = to_wide_null(MAIN_WINDOW_TITLE);
+        let title_w = to_wide_null(window_title);
         if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) } {
             if !hwnd.0.is_null() {
                 unsafe {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
+                    if is_bar {
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    } else {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
                 }
             }
         }
         return None;
     }
     Some(SingleInstanceGuard(handle))
+}
+
+fn get_work_area(anchor_x: Option<i32>, anchor_y: Option<i32>) -> RECT {
+    let pt = match (anchor_x, anchor_y) {
+        (Some(x), Some(y)) => POINT { x, y },
+        _ => {
+            let mut cursor = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut cursor);
+            }
+            cursor
+        }
+    };
+
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_invalid() {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                return info.rcWork;
+            }
+        }
+
+        let mut work = RECT::default();
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut RECT as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        work
+    }
 }
 
 fn shell_execute_open(file: &str, params: Option<&str>) -> Result<(), String> {
@@ -221,8 +346,36 @@ fn pick_folder_com(initial_dir: Option<String>) -> Result<Option<String>, String
 }
 
 #[tauri::command]
-fn get_daemon_url(state: tauri::State<'_, DaemonUrlState>) -> String {
-    state.0.clone()
+fn get_daemon_url(state: tauri::State<'_, LaunchConfig>) -> String {
+    state.daemon_url.clone()
+}
+
+#[tauri::command]
+fn get_launch_config(state: tauri::State<'_, LaunchConfig>) -> LaunchConfig {
+    state.inner().clone()
+}
+
+#[tauri::command]
+fn open_main_gui(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, LaunchConfig>,
+    tab: Option<String>,
+) -> Result<(), String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("Failed to resolve executable path: {e}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--mode", "main", "--daemon-url", &state.daemon_url]);
+    if let Some(tab_name) = tab.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--tab", tab_name]);
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW.0);
+    cmd.spawn()
+        .map_err(|e| format!("Failed to launch main GUI: {e}"))?;
+
+    if state.mode == "bar" {
+        app.exit(0);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -346,23 +499,81 @@ fn window_close(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.close();
     }
+    if let Some(bar_win) = app.get_webview_window("bar") {
+        let _ = bar_win.close();
+    }
     app.exit(0);
     Ok(())
 }
 
 fn main() {
-    let _single_instance = match acquire_single_instance_or_activate() {
+    let launch_config = parse_launch_config_from_args(std::env::args());
+
+    let _single_instance = match acquire_single_instance(&launch_config.mode) {
         Some(guard) => guard,
         None => std::process::exit(0),
     };
 
-    let daemon_url = parse_daemon_url_from_args(std::env::args());
+    let setup_config = launch_config.clone();
 
     tauri::Builder::default()
-        .manage(DaemonUrlState(daemon_url))
+        .manage(launch_config)
         .manage(OauthSubmitFlag(Arc::new(AtomicBool::new(false))))
-        .setup(|app| {
-            if let Some(main_win) = app.get_webview_window("main") {
+        .setup(move |app| {
+            if setup_config.mode == "bar" {
+                let bar_win =
+                    WebviewWindowBuilder::new(app, "bar", WebviewUrl::App("index.html".into()))
+                        .title(BAR_WINDOW_TITLE)
+                        .inner_size(BAR_WINDOW_WIDTH, BAR_WINDOW_HEIGHT)
+                        .decorations(false)
+                        .resizable(false)
+                        .always_on_top(true)
+                        .skip_taskbar(true)
+                        .focused(true)
+                        .visible(false)
+                        .build()?;
+
+                let work = get_work_area(setup_config.anchor_x, setup_config.anchor_y);
+                let _ = bar_win.set_position(Position::Physical(PhysicalPosition::new(
+                    work.left + 8,
+                    work.top + 8,
+                )));
+                let scale = bar_win.scale_factor().unwrap_or(1.0);
+                let pw = (BAR_WINDOW_WIDTH * scale).round() as i32;
+                let ph = (BAR_WINDOW_HEIGHT * scale).round() as i32;
+                let ax = setup_config.anchor_x.unwrap_or(work.right - pw / 2 - 12);
+                let min_x = work.left + 8;
+                let max_x = (work.right - pw - 12).max(min_x);
+                let x = (ax - pw / 2).clamp(min_x, max_x);
+                let y = (work.bottom - ph - 10).max(work.top + 8);
+                let _ = bar_win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+                let _ = bar_win.show();
+                let _ = bar_win.set_focus();
+
+                let started_at = Instant::now();
+                let app_handle = app.handle().clone();
+                bar_win.on_window_event(move |event| match event {
+                    WindowEvent::Focused(false) => {
+                        if started_at.elapsed() >= Duration::from_millis(250) {
+                            app_handle.exit(0);
+                        }
+                    }
+                    WindowEvent::CloseRequested { .. } => {
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                });
+            } else {
+                let main_win =
+                    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                        .title(MAIN_WINDOW_TITLE)
+                        .inner_size(960.0, 640.0)
+                        .min_inner_size(900.0, 640.0)
+                        .decorations(false)
+                        .resizable(true)
+                        .center()
+                        .build()?;
+
                 let app_handle = app.handle().clone();
                 main_win.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { .. } = event {
@@ -377,6 +588,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_daemon_url,
+            get_launch_config,
+            open_main_gui,
             pick_local_folder,
             reveal_in_explorer,
             open_external_url,
@@ -432,5 +645,56 @@ mod tests {
         assert!(validate_http_url("ms-msdt:/id").is_err());
         assert!(validate_http_url("https://").is_err());
         assert!(validate_http_url("https://nas.example.com /bad").is_err());
+    }
+
+    #[test]
+    fn parse_launch_config_parses_mode_tab_and_anchors() {
+        assert_eq!(
+            parse_launch_config_from_args(["fnsync-gui.exe"]),
+            LaunchConfig {
+                daemon_url: "http://127.0.0.1:18765".to_string(),
+                mode: "main".to_string(),
+                initial_tab: None,
+                anchor_x: None,
+                anchor_y: None,
+            }
+        );
+
+        assert_eq!(
+            parse_launch_config_from_args([
+                "fnsync-gui.exe",
+                "--mode",
+                "BAR",
+                "--daemon-url",
+                "http://127.0.0.1:19999/",
+                "--anchor-x",
+                "1820",
+                "--anchor-y=1040",
+            ]),
+            LaunchConfig {
+                daemon_url: "http://127.0.0.1:19999".to_string(),
+                mode: "bar".to_string(),
+                initial_tab: None,
+                anchor_x: Some(1820),
+                anchor_y: Some(1040),
+            }
+        );
+
+        assert_eq!(
+            parse_launch_config_from_args([
+                "fnsync-gui.exe",
+                "--mode=main",
+                "--tab",
+                "setting",
+                "--anchor-x=bad",
+            ]),
+            LaunchConfig {
+                daemon_url: "http://127.0.0.1:18765".to_string(),
+                mode: "main".to_string(),
+                initial_tab: Some("setting".to_string()),
+                anchor_x: None,
+                anchor_y: None,
+            }
+        );
     }
 }

@@ -5,8 +5,9 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use fnsync_core::SyncEngine;
 use fnsync_proto::models::{SyncTotalStatus, TaskStatus};
@@ -23,13 +24,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, LoadImageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, IMAGE_ICON,
-    LR_LOADFROMFILE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON,
-    SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP,
-    WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadImageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA,
+    HICON, ICONINFO, IMAGE_ICON, LR_LOADFROMFILE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    SM_CXSMICON, SM_CYSMICON, SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::web::{open_url_in_browser, status_label};
@@ -39,12 +41,72 @@ const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_UPDATE_STATUS: u32 = WM_APP + 2;
 const WM_APP_EXIT: u32 = WM_APP + 3;
 
+const TIMER_SINGLE_CLICK: usize = 1;
+const SINGLE_CLICK_DELAY_MS: u32 = 220;
+const BAR_WINDOW_TITLE: &str = "飞牛同步状态";
+
 const IDM_STATUS_HEADER: usize = 1000;
 const IDM_OPEN_DASHBOARD: usize = 1001;
 const IDM_TOGGLE_PAUSE: usize = 1002;
 const IDM_EXIT: usize = 1003;
 const IDM_RESCAN_ALL: usize = 1004;
 const IDM_OPEN_GUI: usize = 1005;
+
+fn find_gui_exe() -> Option<std::path::PathBuf> {
+    let exe_path = std::env::current_exe().ok()?;
+    let exe_dir = exe_path.parent()?;
+    let gui_exe = exe_dir.join("fnsync-gui.exe");
+    gui_exe.is_file().then_some(gui_exe)
+}
+
+fn spawn_gui_exe(gui_exe: &std::path::Path, args: &[&str]) -> Result<(), String> {
+    std::process::Command::new(gui_exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .map(|_child| ())
+        .map_err(|e| format!("failed to launch {}: {e}", gui_exe.display()))
+}
+
+fn close_bar_popup_if_open() -> bool {
+    let title_w = to_wide_null(BAR_WINDOW_TITLE);
+    if let Ok(bar_hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) } {
+        if !bar_hwnd.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(bar_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Toggles the `fnsync-gui` tray flyout bar near `(x, y)`, or falls back to the Web Dashboard.
+pub fn toggle_bar_popup(dashboard_url: &str, x: i32, y: i32) -> Result<(), String> {
+    if close_bar_popup_if_open() {
+        return Ok(());
+    }
+
+    if let Some(gui_exe) = find_gui_exe() {
+        let ax = x.to_string();
+        let ay = y.to_string();
+        return spawn_gui_exe(
+            &gui_exe,
+            &[
+                "--mode",
+                "bar",
+                "--daemon-url",
+                dashboard_url,
+                "--anchor-x",
+                &ax,
+                "--anchor-y",
+                &ay,
+            ],
+        );
+    }
+
+    open_url_in_browser(dashboard_url)
+}
 
 /// Brings an already-open `fnsync-gui` window to the foreground, launches `<exe_dir>\fnsync-gui.exe`
 /// if present, or falls back to opening the Web Dashboard in the default browser.
@@ -60,19 +122,8 @@ pub fn open_gui_or_dashboard(dashboard_url: &str) -> Result<(), String> {
         }
     }
 
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let gui_exe = exe_dir.join("fnsync-gui.exe");
-            if gui_exe.is_file() {
-                std::process::Command::new(&gui_exe)
-                    .args(["--daemon-url", dashboard_url])
-                    .creation_flags(CREATE_NO_WINDOW.0)
-                    .spawn()
-                    .map(|_child| ())
-                    .map_err(|e| format!("failed to launch {}: {e}", gui_exe.display()))?;
-                return Ok(());
-            }
-        }
+    if let Some(gui_exe) = find_gui_exe() {
+        return spawn_gui_exe(&gui_exe, &["--mode", "main", "--daemon-url", dashboard_url]);
     }
 
     open_url_in_browser(dashboard_url)
@@ -118,11 +169,18 @@ struct TrayContext {
     shutdown_notify: Arc<Notify>,
     current_status: AtomicU8,
     paused_all: AtomicBool,
+    last_click_x: AtomicI32,
+    last_click_y: AtomicI32,
+    started_at: Instant,
+    last_dblclk_ms: AtomicU64,
     taskbar_created_msg: u32,
     icons: [HICON; 4],
 }
 
 impl TrayContext {
+    fn now_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64 + 1
+    }
     fn sync_status(&self) -> SyncTotalStatus {
         let raw = self.current_status.load(Ordering::Acquire) as i32;
         SyncTotalStatus::try_from(raw).unwrap_or(SyncTotalStatus::NoTask)
@@ -221,6 +279,10 @@ pub fn run_tray_loop(
         shutdown_notify: Arc::clone(&shutdown_notify),
         current_status: AtomicU8::new(SyncTotalStatus::NoTask as u8),
         paused_all: AtomicBool::new(false),
+        last_click_x: AtomicI32::new(0),
+        last_click_y: AtomicI32::new(0),
+        started_at: Instant::now(),
+        last_dblclk_ms: AtomicU64::new(0),
         taskbar_created_msg,
         icons,
     });
@@ -363,15 +425,43 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_APP_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             match ev {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                WM_LBUTTONUP => {
+                    let last_dbl = ctx.last_dblclk_ms.load(Ordering::Acquire);
+                    if last_dbl != 0 && ctx.now_ms().saturating_sub(last_dbl) <= 250 {
+                        // Ignore trailing WM_LBUTTONUP emitted immediately after WM_LBUTTONDBLCLK.
+                        ctx.last_dblclk_ms.store(0, Ordering::Release);
+                    } else {
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        ctx.last_click_x.store(pt.x, Ordering::Release);
+                        ctx.last_click_y.store(pt.y, Ordering::Release);
+                        let _ = SetTimer(hwnd, TIMER_SINGLE_CLICK, SINGLE_CLICK_DELAY_MS, None);
+                    }
+                }
+                WM_LBUTTONDBLCLK => {
+                    let _ = KillTimer(hwnd, TIMER_SINGLE_CLICK);
+                    ctx.last_dblclk_ms.store(ctx.now_ms(), Ordering::Release);
+                    let _ = close_bar_popup_if_open();
                     if let Err(e) = open_gui_or_dashboard(&ctx.dashboard_url) {
                         tracing::warn!("failed to open GUI or dashboard: {e}");
                     }
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    let _ = KillTimer(hwnd, TIMER_SINGLE_CLICK);
                     show_tray_context_menu(hwnd, ctx);
                 }
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_SINGLE_CLICK {
+                let _ = KillTimer(hwnd, TIMER_SINGLE_CLICK);
+                let x = ctx.last_click_x.load(Ordering::Acquire);
+                let y = ctx.last_click_y.load(Ordering::Acquire);
+                if let Err(e) = toggle_bar_popup(&ctx.dashboard_url, x, y) {
+                    tracing::warn!("failed to toggle bar popup: {e}");
+                }
             }
             LRESULT(0)
         }

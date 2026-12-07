@@ -3,7 +3,9 @@
   "identifier": "default",
   "description": "Default capabilities for FnSync ARM64 GUI",
   "windows": [
-    "main"
+    "main",
+    "bar",
+    "oauth"
   ],
   "permissions": [
     "core:default",

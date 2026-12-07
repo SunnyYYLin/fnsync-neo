@@ -97,6 +97,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(serve_index))
         .route("/api/health", get(get_health))
         .route("/api/system/info", get(get_system_info))
+        .route("/api/system/quit", post(post_system_quit))
         .route("/api/status", get(get_status))
         .route("/api/events", get(sse_events))
         .route("/api/login", post(post_login))
@@ -361,6 +362,11 @@ async fn get_system_info(State(state): State<AppState>) -> Json<Value> {
         "pipe_name": state.config.pipe_name,
         "isolated": state.config.isolated,
     }))
+}
+
+async fn post_system_quit(State(state): State<AppState>) -> Json<Value> {
+    state.shutdown_notify.notify_waiters();
+    Json(json!({ "ok": true }))
 }
 
 #[derive(Serialize)]
@@ -2339,5 +2345,34 @@ mod tests {
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
 
         state.shutdown_notify.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn system_quit_notifies_shutdown_and_returns_ok() {
+        let (_dir, state, base) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        let waiter = tokio::spawn({
+            let shutdown = Arc::clone(&state.shutdown_notify);
+            async move {
+                shutdown.notified().await;
+            }
+        });
+        // Let the spawned waiter register on `Notify` before firing the request.
+        tokio::task::yield_now().await;
+
+        let resp = client
+            .post(format!("{base}/api/system/quit"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body, json!({ "ok": true }));
+
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("shutdown_notify should wake waiter")
+            .unwrap();
     }
 }

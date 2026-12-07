@@ -1,0 +1,22 @@
+﻿[workspace]
+resolver = "2"
+members = [
+    "crates/fnsync-proto",
+    "crates/fnsync-core",
+    "crates/fnsync-cfapi",
+    "crates/provider",
+    "crates/trim-ext",
+    "crates/trim-menu-ext",
+    "crates/fnsync-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

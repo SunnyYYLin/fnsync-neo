@@ -1,0 +1,6 @@
+﻿[package]
+name = "fnsync-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

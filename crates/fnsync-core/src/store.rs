@@ -695,6 +695,40 @@ impl Store {
         let db_rule = rule.to_db();
 
         self.with_transaction(|tx| {
+            let target_nas = normalize_nas_path_for_dup_check(&input.nas_path);
+            let mut stmt = tx.prepare(
+                "SELECT nas_acc_id, name, nas_path, pc_path FROM tasks ORDER BY id ASC",
+            )?;
+            let existing = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            for (nas_acc_id, name, nas_path, pc_path) in existing {
+                if paths_overlap_windows(&input.pc_path, &pc_path) {
+                    return Err(CoreError::Constraint(format!(
+                        "path_overlap: local path '{}' overlaps existing task '{}' ('{}')",
+                        input.pc_path, name, pc_path
+                    )));
+                }
+                if nas_acc_id == input.nas_acc_id
+                    && !target_nas.is_empty()
+                    && normalize_nas_path_for_dup_check(&nas_path) == target_nas
+                {
+                    return Err(CoreError::Constraint(format!(
+                        "nas_path_duplicate: NAS path '{}' is already bound to task '{}'",
+                        input.nas_path, name
+                    )));
+                }
+            }
+
             tx.execute(
                 "INSERT INTO tasks (
                     nas_acc_id, name, address, conn_type, uuid, identifier, mode,
@@ -1072,8 +1106,8 @@ impl Store {
             }
         }
         if !params_in.keyword.trim().is_empty() {
-            let pat = format!("%{}%", params_in.keyword.trim());
-            conditions.push("(name LIKE ? OR path LIKE ?)".to_string());
+            let pat = format!("%{}%", escape_like_pattern(params_in.keyword.trim()));
+            conditions.push("(name LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\')".to_string());
             bind_values.push(pat.clone().into());
             bind_values.push(pat.into());
         }
@@ -1092,9 +1126,9 @@ impl Store {
             |r| r.get(0),
         )?;
 
-        let page_size = params_in.page_size.unwrap_or(50).clamp(1, 1000) as i64;
-        let page = params_in.page.max(1) as i64;
-        let offset = (page - 1) * page_size;
+        let page_size = i64::try_from(params_in.page_size.unwrap_or(50).clamp(1, 1000)).unwrap_or(1000);
+        let page = i64::try_from(params_in.page.max(1)).unwrap_or(i64::MAX);
+        let offset = page.saturating_sub(1).saturating_mul(page_size);
 
         let list_sql = format!(
             "SELECT id, task_id, action_code, is_dir, name, path, status, failed_code,
@@ -1148,13 +1182,17 @@ impl Store {
         self.with_transaction(|tx| {
             let mut removed = 0usize;
             if max_days > 0 {
-                let cutoff_ms = now_ms.saturating_sub((max_days as i64) * 86_400_000);
+                let retention_ms = i64::try_from(max_days)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(86_400_000);
+                let cutoff_ms = now_ms.saturating_sub(retention_ms);
                 removed += tx.execute("DELETE FROM logs WHERE created_at < ?1", params![cutoff_ms])?;
             }
             if max_rows > 0 {
+                let max_rows_i64 = i64::try_from(max_rows).unwrap_or(i64::MAX);
                 let total: i64 = tx.query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))?;
-                if total > max_rows as i64 {
-                    let excess = total - max_rows as i64;
+                if total > max_rows_i64 {
+                    let excess = total.saturating_sub(max_rows_i64);
                     removed += tx.execute(
                         "DELETE FROM logs WHERE id IN (
                             SELECT id FROM logs ORDER BY created_at ASC, id ASC LIMIT ?1
@@ -1567,9 +1605,9 @@ impl Store {
                 "SELECT local_path, remote_path, server_version, content_version, local_size, local_mtime
                  FROM file_base_versions
                  WHERE local_root = ?1 AND remote_root = ?2
-                   AND (remote_path = ?3 OR remote_path LIKE ?4)",
+                   AND (remote_path = ?3 OR remote_path LIKE ?4 ESCAPE '\\')",
             )?;
-            let like_pat = format!("{old_rp}/%");
+            let like_pat = format!("{}/%", escape_like_pattern(&old_rp));
             let existing: Vec<BaseVersionRecord> = stmt
                 .query_map(params![lr, rr, old_rp, like_pat], |r| {
                     Ok(BaseVersionRecord {
@@ -1591,7 +1629,7 @@ impl Store {
             tx.execute(
                 "DELETE FROM file_base_versions
                  WHERE local_root = ?1 AND remote_root = ?2
-                   AND (remote_path = ?3 OR remote_path LIKE ?4)",
+                   AND (remote_path = ?3 OR remote_path LIKE ?4 ESCAPE '\\')",
                 params![lr, rr, old_rp, like_pat],
             )?;
 
@@ -2023,7 +2061,9 @@ pub fn decode_folder_settings_dat(bytes: &[u8]) -> CoreResult<Vec<String>> {
         match first {
             0..=0xFA => Ok(u64::from(first)),
             0xFB => {
-                let end = *pos + 2;
+                let end = pos
+                    .checked_add(2)
+                    .ok_or_else(|| CoreError::InvalidState("u16 varint offset overflow".into()))?;
                 let buf = slice
                     .get(*pos..end)
                     .ok_or_else(|| CoreError::InvalidState("truncated u16 varint".into()))?;
@@ -2031,7 +2071,9 @@ pub fn decode_folder_settings_dat(bytes: &[u8]) -> CoreResult<Vec<String>> {
                 Ok(u64::from(u16::from_le_bytes(buf.try_into().expect("2B"))))
             }
             0xFC => {
-                let end = *pos + 4;
+                let end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| CoreError::InvalidState("u32 varint offset overflow".into()))?;
                 let buf = slice
                     .get(*pos..end)
                     .ok_or_else(|| CoreError::InvalidState("truncated u32 varint".into()))?;
@@ -2039,7 +2081,9 @@ pub fn decode_folder_settings_dat(bytes: &[u8]) -> CoreResult<Vec<String>> {
                 Ok(u64::from(u32::from_le_bytes(buf.try_into().expect("4B"))))
             }
             0xFD => {
-                let end = *pos + 8;
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| CoreError::InvalidState("u64 varint offset overflow".into()))?;
                 let buf = slice
                     .get(*pos..end)
                     .ok_or_else(|| CoreError::InvalidState("truncated u64 varint".into()))?;
@@ -2056,11 +2100,18 @@ pub fn decode_folder_settings_dat(bytes: &[u8]) -> CoreResult<Vec<String>> {
         return Ok(Vec::new());
     }
     let mut pos = 0usize;
-    let count = read_varint(bytes, &mut pos)? as usize;
+    let count_u64 = read_varint(bytes, &mut pos)?;
+    let count = usize::try_from(count_u64)
+        .map_err(|_| CoreError::InvalidState("folder_settings.dat count overflow".into()))?;
     let mut out = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
-        let len = read_varint(bytes, &mut pos)? as usize;
-        let end = pos + len;
+        let len_u64 = read_varint(bytes, &mut pos)?;
+        let len = usize::try_from(len_u64).map_err(|_| {
+            CoreError::InvalidState("folder_settings.dat string length overflow".into())
+        })?;
+        let end = pos.checked_add(len).ok_or_else(|| {
+            CoreError::InvalidState("folder_settings.dat string offset overflow".into())
+        })?;
         let str_bytes = bytes
             .get(pos..end)
             .ok_or_else(|| CoreError::InvalidState("truncated string in folder_settings.dat".into()))?;
@@ -2338,6 +2389,55 @@ fn normalize_db_path(p: &str) -> String {
     p.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
+fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn normalize_windows_cmp_path(path: &str) -> String {
+    let replaced = path.trim().replace('/', "\\");
+    let trimmed = replaced.trim_end_matches('\\');
+    trimmed.to_ascii_lowercase()
+}
+
+/// Returns `true` if two local Windows paths are equal or one is a nested subfolder of the other.
+pub fn paths_overlap_windows(a: &str, b: &str) -> bool {
+    let na = normalize_windows_cmp_path(a);
+    let nb = normalize_windows_cmp_path(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    let a_child_of_b = na
+        .strip_prefix(&nb)
+        .is_some_and(|rest| rest.starts_with('\\'));
+    let b_child_of_a = nb
+        .strip_prefix(&na)
+        .is_some_and(|rest| rest.starts_with('\\'));
+    a_child_of_b || b_child_of_a
+}
+
+fn normalize_nas_path_for_dup_check(path: &str) -> String {
+    let norm = path.trim().replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() && norm.starts_with('/') {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn replace_prefix(value: &str, old_prefix: &str, new_prefix: &str) -> String {
     if value == old_prefix {
         new_prefix.to_string()
@@ -2365,4 +2465,143 @@ pub(crate) fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fnsync_proto::models::SyncMode;
+
+    fn sample_acc() -> NasAccountCreate {
+        NasAccountCreate {
+            nas_id: "m1".into(),
+            uid: 1000,
+            nas_name: "nas".into(),
+            address: "192.168.1.10:5667".into(),
+            conn_type: "ip".into(),
+            username: "u".into(),
+            secret_data: String::new(),
+            long_token: "lt".into(),
+            token: "t".into(),
+            failed_code: 0,
+            pub_key: "pk".into(),
+            secret: "sec".into(),
+            si: "si".into(),
+            computer_name: "pc".into(),
+            fnos_version: "1.2.0".into(),
+            cookie: String::new(),
+        }
+    }
+
+    fn sample_task(acc_id: i64, name: &str, pc: &str, nas: &str) -> TaskEntryCreate {
+        TaskEntryCreate {
+            nas_acc_id: acc_id,
+            name: name.into(),
+            address: "192.168.1.10:5667".into(),
+            conn_type: "ip".into(),
+            uuid: format!("u-{name}"),
+            identifier: format!("id-{name}"),
+            mode: SyncMode::Bisynchronous,
+            nas_path: nas.into(),
+            pc_path: pc.into(),
+            status: 1,
+            is_init_sync: 0,
+            filter_rule: FilterRule::default().to_db(),
+            open_cloud: false,
+        }
+    }
+
+    #[test]
+    fn rename_base_version_prefix_escapes_sql_like_wildcards() {
+        let store = Store::open_in_memory().unwrap();
+        let lr = r"C:\Sync\Root";
+        let rr = "/vol1/1000/Sync";
+        for (lp, rp) in [
+            (r"C:\Sync\Root\2024_01\a.txt", "2024_01/a.txt"),
+            (r"C:\Sync\Root\2024-01\b.txt", "2024-01/b.txt"),
+        ] {
+            store
+                .upsert_base_version(&BaseVersionRecord {
+                    local_root: lr.into(),
+                    remote_root: rr.into(),
+                    local_path: lp.into(),
+                    remote_path: rp.into(),
+                    server_version: 1,
+                    content_version: 1,
+                    local_size: Some(10),
+                    local_mtime: Some(10),
+                    updated_at: 10,
+                })
+                .unwrap();
+        }
+
+        let moved = store
+            .rename_base_version_prefix(
+                lr,
+                rr,
+                "2024_01",
+                "2024_02",
+                r"C:\Sync\Root\2024_01",
+                r"C:\Sync\Root\2024_02",
+            )
+            .unwrap();
+        assert_eq!(moved, 1);
+        assert!(store.get_base_version(lr, rr, "2024_02/a.txt").unwrap().is_some());
+        assert!(store.get_base_version(lr, rr, "2024_01/a.txt").unwrap().is_none());
+        assert!(store.get_base_version(lr, rr, "2024-01/b.txt").unwrap().is_some());
+    }
+
+    #[test]
+    fn create_task_rejects_overlapping_pc_path_and_duplicate_nas_path_atomically() {
+        let store = Store::open_in_memory().unwrap();
+        let acc_id = store.insert_nas_account(&sample_acc()).unwrap();
+        store
+            .create_task(&sample_task(acc_id, "Docs", r"C:\Users\demo\Docs", "/vol1/1000/Docs"))
+            .unwrap();
+
+        let err_overlap = store
+            .create_task(&sample_task(
+                acc_id,
+                "DocsSub",
+                r"c:/users/demo/docs/sub",
+                "/vol1/1000/Other",
+            ))
+            .unwrap_err();
+        assert!(matches!(err_overlap, CoreError::Constraint(ref msg) if msg.starts_with("path_overlap:")));
+
+        let err_nas = store
+            .create_task(&sample_task(
+                acc_id,
+                "DocsDupNas",
+                r"C:\Users\demo\Other",
+                "/vol1/1000/Docs/",
+            ))
+            .unwrap_err();
+        assert!(matches!(err_nas, CoreError::Constraint(ref msg) if msg.starts_with("nas_path_duplicate:")));
+    }
+
+    #[test]
+    fn decode_folder_settings_dat_and_log_queries_handle_huge_bounds() {
+        // Bincode2: count=1, string length=u64::MAX (0xFD + 8x 0xFF) -> checked_add error, no panic.
+        let mut crafted = vec![0x01, 0xFD];
+        crafted.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(decode_folder_settings_dat(&crafted).is_err());
+
+        let store = Store::open_in_memory().unwrap();
+        let resp = store
+            .query_logs(&GetLogsParams {
+                page: u64::MAX,
+                page_size: Some(u64::MAX),
+                start_time: String::new(),
+                end_time: String::new(),
+                keyword: "100%_test".into(),
+                action_code: None,
+                is_dir: None,
+                task_id: None,
+                status: None,
+            })
+            .unwrap();
+        assert_eq!(resp.total, 0);
+        assert_eq!(store.prune_logs_by_retention(u64::MAX, u64::MAX).unwrap(), 0);
+    }
 }

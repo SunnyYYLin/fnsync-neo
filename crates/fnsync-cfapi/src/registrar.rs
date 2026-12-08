@@ -182,35 +182,45 @@ fn resolve_icon_path_from_base(base_dir: Option<&Path>) -> PathBuf {
 
 /// Owned backing buffers for [`CF_SYNC_REGISTRATION`] and [`CF_SYNC_POLICIES`].
 pub struct CfSyncRegistrationSpec {
-    _provider_name_w: Vec<u16>,
-    _provider_version_w: Vec<u16>,
-    _context: Vec<u8>,
-    /// Populated `CF_SYNC_REGISTRATION` struct pointing to owned UTF-16/context buffers.
-    pub registration: CF_SYNC_REGISTRATION,
+    provider_name_w: Vec<u16>,
+    provider_version_w: Vec<u16>,
+    context: Vec<u8>,
+    provider_id: GUID,
+    in_sync_policy: u32,
     /// Populated `CF_SYNC_POLICIES` struct matching FnSync (`Hydration=Full`, `Population=Full`, `InSync=0x11`).
     pub policies: CF_SYNC_POLICIES,
 }
 
-/// Builds exact [`CF_SYNC_REGISTRATION`] and [`CF_SYNC_POLICIES`] values from [`SyncRootConfig`].
+impl CfSyncRegistrationSpec {
+    /// Constructs a [`CF_SYNC_REGISTRATION`] whose pointers reference the owned buffers in `self`.
+    pub fn registration(&self) -> CF_SYNC_REGISTRATION {
+        CF_SYNC_REGISTRATION {
+            StructSize: std::mem::size_of::<CF_SYNC_REGISTRATION>() as u32,
+            ProviderName: PCWSTR(self.provider_name_w.as_ptr()),
+            ProviderVersion: PCWSTR(self.provider_version_w.as_ptr()),
+            SyncRootIdentity: if self.context.is_empty() {
+                std::ptr::null()
+            } else {
+                self.context.as_ptr().cast()
+            },
+            SyncRootIdentityLength: self.context.len() as u32,
+            FileIdentity: std::ptr::null(),
+            FileIdentityLength: 0,
+            ProviderId: self.provider_id,
+        }
+    }
+
+    /// Returns the configured in-sync policy flags.
+    pub const fn in_sync_policy(&self) -> u32 {
+        self.in_sync_policy
+    }
+}
+
+/// Builds exact [`CfSyncRegistrationSpec`] and [`CF_SYNC_POLICIES`] values from [`SyncRootConfig`].
 pub fn build_cf_sync_registration(cfg: &SyncRootConfig) -> CfSyncRegistrationSpec {
     let provider_name_w = str_to_wide_null(&cfg.provider_name);
     let provider_version_w = str_to_wide_null(&cfg.version);
     let context = cfg.context.clone();
-
-    let registration = CF_SYNC_REGISTRATION {
-        StructSize: std::mem::size_of::<CF_SYNC_REGISTRATION>() as u32,
-        ProviderName: PCWSTR(provider_name_w.as_ptr()),
-        ProviderVersion: PCWSTR(provider_version_w.as_ptr()),
-        SyncRootIdentity: if context.is_empty() {
-            std::ptr::null()
-        } else {
-            context.as_ptr().cast()
-        },
-        SyncRootIdentityLength: context.len() as u32,
-        FileIdentity: std::ptr::null(),
-        FileIdentityLength: 0,
-        ProviderId: cfg.provider_id,
-    };
 
     let policies = CF_SYNC_POLICIES {
         StructSize: std::mem::size_of::<CF_SYNC_POLICIES>() as u32,
@@ -228,10 +238,11 @@ pub fn build_cf_sync_registration(cfg: &SyncRootConfig) -> CfSyncRegistrationSpe
     };
 
     CfSyncRegistrationSpec {
-        _provider_name_w: provider_name_w,
-        _provider_version_w: provider_version_w,
-        _context: context,
-        registration,
+        provider_name_w,
+        provider_version_w,
+        context,
+        provider_id: cfg.provider_id,
+        in_sync_policy: cfg.in_sync_policy,
         policies,
     }
 }
@@ -267,6 +278,33 @@ impl Drop for WinRtApartment {
         if self.0 {
             unsafe { RoUninitialize() };
         }
+    }
+}
+
+fn run_in_mta<F, R>(f: F) -> CfResult<R>
+where
+    F: FnOnce() -> CfResult<R> + Send + 'static,
+    R: Send + 'static,
+{
+    match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+        Ok(()) => {
+            let _guard = WinRtApartment(true);
+            f()
+        }
+        Err(e) if e.code() == RPC_E_CHANGED_MODE => {
+            let handle = std::thread::Builder::new()
+                .name("fnsync-winrt-mta".to_string())
+                .spawn(move || {
+                    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
+                        .map_err(|err| CfError::from_windows_error("RoInitialize(MTA)", err))?;
+                    let _guard = WinRtApartment(true);
+                    f()
+                })?;
+            handle
+                .join()
+                .map_err(|_| CfError::Delegate("WinRT MTA helper thread panicked".to_string()))?
+        }
+        Err(e) => Err(CfError::from_windows_error("RoInitialize", e)),
     }
 }
 
@@ -448,8 +486,11 @@ fn register_explorer_namespace(
 /// Registers a Cloud Files SyncRoot via WinRT `StorageProviderSyncRootManager` (`04` §2.2).
 pub fn register_sync_root(cfg: &SyncRootConfig) -> CfResult<RegisterResult> {
     cfg.validate()?;
-    let _winrt = WinRtApartment::enter()?;
+    let cfg_owned = cfg.clone();
+    run_in_mta(move || register_sync_root_in_mta(&cfg_owned))
+}
 
+fn register_sync_root_in_mta(cfg: &SyncRootConfig) -> CfResult<RegisterResult> {
     let icon_path = cfg.resolved_icon_path();
     let path_h = HSTRING::from(cfg.sync_root_path.to_string_lossy().as_ref());
     let folder = StorageFolder::GetFolderFromPathAsync(&path_h)

@@ -59,7 +59,7 @@ impl RateLimiter {
     /// Updates the rate limit dynamically in bytes/sec (`None` or `Some(0)` disables throttling).
     pub fn set_bytes_per_sec(&self, bps: Option<u64>) {
         let raw = match bps {
-            Some(v) if v > 0 => v as i64,
+            Some(v) if v > 0 => v.min(i64::MAX as u64) as i64,
             _ => -1,
         };
         self.rate_bps.store(raw, Ordering::Relaxed);
@@ -283,6 +283,8 @@ pub struct GenApplyRequest {
     pub content_version: Option<i64>,
     /// Raw full-file or `fast_rsync` delta body.
     pub body: Bytes,
+    /// Optional file path + byte length for streaming full uploads without buffering in RAM.
+    pub body_file: Option<(std::path::PathBuf, u64)>,
     /// Optional progress callback `(sent_so_far, total_len)` invoked per streamed chunk.
     pub progress_cb: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
 }
@@ -301,6 +303,7 @@ impl std::fmt::Debug for GenApplyRequest {
             .field("diff_md5", &self.diff_md5)
             .field("content_version", &self.content_version)
             .field("body_len", &self.body.len())
+            .field("body_file", &self.body_file)
             .field("has_progress_cb", &self.progress_cb.is_some())
             .finish()
     }
@@ -384,7 +387,8 @@ impl SyncClient {
         let normalized_addr = normalize_direct_address(&config.address, config.tls)?;
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(config.request_timeout)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(config.request_timeout)
             .danger_accept_invalid_certs(config.danger_accept_invalid_certs)
             .build()?;
         Ok(Self {
@@ -474,6 +478,7 @@ impl SyncClient {
             .http
             .post(self.route_url(SyncRoute::GenSign))
             .headers(headers)
+            .timeout(self.config.request_timeout)
             .send()
             .await?;
         let status = resp.status();
@@ -549,7 +554,11 @@ impl SyncClient {
 
     /// Route 2: `POST /sync/genapply` — uploads full file or `fast_rsync` delta body.
     pub async fn gen_apply(&self, req: GenApplyRequest) -> CoreResult<SyncResponseMeta> {
-        let body_len = req.body.len();
+        let body_len: u64 = if let Some((_, len)) = &req.body_file {
+            *len
+        } else {
+            req.body.len() as u64
+        };
         let mut extra = vec![
             (headers::X_CHECKSUM, req.checksum),
             (headers::X_BODYLEN, body_len.to_string()),
@@ -579,6 +588,55 @@ impl SyncClient {
                 cb(0, 0);
             }
             reqwest::Body::from(Bytes::new())
+        } else if let Some((file_path, total_len)) = req.body_file.clone() {
+            let file = tokio::fs::File::open(&file_path).await?;
+            let bandwidth = self.bandwidth.clone();
+            let progress_cb = req.progress_cb;
+            let stream = futures_util::stream::unfold(
+                (file, 0u64, total_len, bandwidth, progress_cb),
+                move |(mut file, mut sent, total_len, bandwidth, progress_cb)| async move {
+                    if sent >= total_len {
+                        return None;
+                    }
+                    let remaining = (total_len - sent) as usize;
+                    let to_read = remaining.min(UPLOAD_CHUNK_SIZE);
+                    let mut buf = vec![0u8; to_read];
+                    let mut filled = 0usize;
+                    while filled < to_read {
+                        match tokio::io::AsyncReadExt::read(&mut file, &mut buf[filled..]).await {
+                            Ok(0) => break,
+                            Ok(n) => filled += n,
+                            Err(e) => {
+                                return Some((
+                                    Err(e),
+                                    (file, total_len, total_len, bandwidth, progress_cb),
+                                ))
+                            }
+                        }
+                    }
+                    if filled == 0 {
+                        return Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "file truncated during streaming upload",
+                            )),
+                            (file, total_len, total_len, bandwidth, progress_cb),
+                        ));
+                    }
+                    buf.truncate(filled);
+                    bandwidth.upload.acquire(filled).await;
+                    bandwidth.meter.add_tx(filled as u64);
+                    sent += filled as u64;
+                    if let Some(ref cb) = progress_cb {
+                        cb(sent, total_len);
+                    }
+                    Some((
+                        Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                        (file, sent, total_len, bandwidth, progress_cb),
+                    ))
+                },
+            );
+            reqwest::Body::wrap_stream(stream)
         } else {
             let body = req.body;
             let total_len = body.len() as u64;
@@ -750,6 +808,7 @@ impl SyncClient {
             .http
             .delete(self.route_url(SyncRoute::Delete))
             .headers(headers)
+            .timeout(self.config.request_timeout)
             .send()
             .await?;
         let status = resp.status();
@@ -770,6 +829,7 @@ impl SyncClient {
             .http
             .get(self.route_url(SyncRoute::GenDir))
             .headers(headers)
+            .timeout(self.config.request_timeout)
             .send()
             .await?;
         let status = resp.status();
@@ -802,6 +862,7 @@ impl SyncClient {
             .http
             .post(self.route_url(SyncRoute::Rename))
             .headers(headers)
+            .timeout(self.config.request_timeout)
             .send()
             .await?;
         let status = resp.status();
@@ -935,6 +996,13 @@ fn map_http_error(status: u16, body: String) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limiter_clamps_large_bytes_per_sec() {
+        let limiter = RateLimiter::from_kbps(-1);
+        limiter.set_bytes_per_sec(Some(u64::MAX));
+        assert_eq!(limiter.limit_bytes_per_sec(), Some(i64::MAX as u64));
+    }
 
     #[test]
     fn sync_response_meta_parses_content_version_and_406_mapping() {
@@ -1081,6 +1149,114 @@ mod tests {
         assert_eq!(meta_empty.version, Some(11));
         assert_eq!(received_len.load(Ordering::SeqCst), 0);
         assert_eq!(*empty_calls.lock().unwrap(), vec![(0, 0)]);
+        assert_eq!(bw.meter.tx_total.load(Ordering::Relaxed), 600_000);
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gen_apply_streams_body_file_in_256kib_chunks() {
+        use fnsync_proto::event_ws::AeadCtx;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("stream_upload.bin");
+        let payload = vec![0x5Au8; 600_000];
+        tokio::fs::write(&file_path, &payload).await.unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received_len = Arc::new(AtomicUsize::new(0));
+        let received_len_srv = Arc::clone(&received_len);
+
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let header_end;
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let content_len = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .expect("explicit Content-Length header required");
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            assert_eq!(buf[header_end..header_end + content_len], vec![0x5Au8; 600_000]);
+            received_len_srv.store(content_len, Ordering::SeqCst);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nx-version: 15\r\n\r\n";
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let session = SharedSyncSession::new(
+            Arc::new(AeadCtx::pre_ecdh()),
+            "tok",
+            ServerSettings::default_fallback(),
+            None,
+        );
+        let bw = BandwidthControl::default();
+        let client = SyncClient::new(
+            SyncClientConfig {
+                address: addr.to_string(),
+                tls: false,
+                danger_accept_invalid_certs: false,
+                watch_root: "/vol1/1000/Sync".into(),
+                conn_id: "c2".into(),
+                ops_hash: 1,
+                uid: 1000,
+                sync_mode: SyncMode::Bisynchronous,
+                session_id: None,
+                request_timeout: Duration::from_secs(5),
+            },
+            session,
+            bw.clone(),
+        )
+        .unwrap();
+
+        let progress_calls = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let calls_cb = Arc::clone(&progress_calls);
+        let meta = client
+            .gen_apply(GenApplyRequest {
+                remote_path: "/vol1/1000/Sync/stream_upload.bin".into(),
+                checksum: "cafebabe".into(),
+                body_file: Some((file_path, 600_000)),
+                progress_cb: Some(Arc::new(move |sent, total| {
+                    calls_cb.lock().unwrap().push((sent, total));
+                })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(meta.version, Some(15));
+        assert_eq!(received_len.load(Ordering::SeqCst), 600_000);
+        assert_eq!(
+            *progress_calls.lock().unwrap(),
+            vec![
+                (262_144, 600_000),
+                (524_288, 600_000),
+                (600_000, 600_000),
+            ]
+        );
         assert_eq!(bw.meter.tx_total.load(Ordering::Relaxed), 600_000);
 
         srv.await.unwrap();

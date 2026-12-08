@@ -5,13 +5,13 @@
 //! `task_dispatcher`, `status_tracker`, `network_recovery`) and `docs/01-frontend-and-db.md` §4.2.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fnsync_proto::models::{
     ExtendedLog, GlobalTasksStatus, SyncMode, SyncTotalStatus, TaskStatus, TrafficStat,
 };
-use tokio::sync::{broadcast, Mutex, Notify, RwLock, Semaphore, SemaphorePermit};
+use tokio::sync::{broadcast, Notify, RwLock, Semaphore, SemaphorePermit};
 
 use crate::error::{CoreError, CoreResult};
 use crate::filter::normalize_rel_path;
@@ -131,19 +131,14 @@ pub struct PathTaskGuard {
 
 impl Drop for PathTaskGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.state.inner.try_lock() {
-            guard.active.remove(&self.key);
-            self.state.notify.notify_waiters();
-        } else {
-            let state = self.state.clone();
-            let key = self.key.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    state.inner.lock().await.active.remove(&key);
-                    state.notify.notify_waiters();
-                });
-            }
-        }
+        let mut guard = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.active.remove(&self.key);
+        drop(guard);
+        self.state.notify.notify_waiters();
     }
 }
 
@@ -152,7 +147,7 @@ impl PathTaskState {
     /// (used by `hydration::hydrate_placeholder` to skip duplicate submissions).
     pub async fn try_acquire(&self, task_id: i64, rel_path: &str) -> Option<PathTaskGuard> {
         let key = (task_id, normalize_rel_path(rel_path));
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.active.contains(&key) {
             return None;
         }
@@ -169,7 +164,7 @@ impl PathTaskState {
         loop {
             let notified = self.notify.notified();
             {
-                let mut guard = self.inner.lock().await;
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if !guard.active.contains(&key) {
                     guard.active.insert(key.clone());
                     return PathTaskGuard {
@@ -185,7 +180,11 @@ impl PathTaskState {
     /// Returns `true` if any operation is currently in flight for `(task_id, rel_path)`.
     pub async fn is_active(&self, task_id: i64, rel_path: &str) -> bool {
         let key = (task_id, normalize_rel_path(rel_path));
-        self.inner.lock().await.active.contains(&key)
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .contains(&key)
     }
 }
 
@@ -378,9 +377,15 @@ impl StatusTracker {
         self.broadcast_status_change(task_id, new_status).await;
     }
 
+    /// Returns the live [`TaskStatus`] for `task_id`, if tracked.
+    pub async fn get_task_status(&self, task_id: i64) -> Option<TaskStatus> {
+        self.tasks.read().await.get(&task_id).map(|t| t.status)
+    }
+
     /// `RemoveTaskStatus` (`04` §6.2).
     pub async fn remove_task_status(&self, task_id: i64) {
         self.tasks.write().await.remove(&task_id);
+        self.clear_task_extended_logs(task_id).await;
         let summary = self.global_status().await;
         let _ = self.events_tx.send(EngineEvent::GlobalStatusUpdated {
             total_status: SyncTotalStatus::from_global_status(&summary),
@@ -390,10 +395,33 @@ impl StatusTracker {
 
     /// `ClearTask`: resets counters for `task_id` while retaining its entry.
     pub async fn clear_task(&self, task_id: i64) {
-        let mut map = self.tasks.write().await;
-        if let Some(entry) = map.get_mut(&task_id) {
-            *entry = PerTaskTracker::default();
+        {
+            let mut map = self.tasks.write().await;
+            if let Some(entry) = map.get_mut(&task_id) {
+                *entry = PerTaskTracker::default();
+            }
         }
+        self.clear_task_extended_logs(task_id).await;
+    }
+
+    /// Removes all active-transfer [`ExtendedLog`] entries belonging to `task_id`
+    /// and emits [`EngineEvent::Progress`].
+    pub async fn clear_task_extended_logs(&self, task_id: i64) {
+        let upload_prefix = format!("upload:{task_id}:");
+        let download_prefix = format!("download:{task_id}:");
+        let hydrate_prefix = format!("hydrate:{task_id}:");
+        let list = {
+            let mut map = self.extended_logs.write().await;
+            map.retain(|k, _| {
+                !k.starts_with(&upload_prefix)
+                    && !k.starts_with(&download_prefix)
+                    && !k.starts_with(&hydrate_prefix)
+            });
+            map.values().cloned().collect::<Vec<_>>()
+        };
+        let _ = self
+            .events_tx
+            .send(EngineEvent::Progress { extended_logs: list });
     }
 
     /// Updates or inserts an active-transfer [`ExtendedLog`] entry and emits [`EngineEvent::Progress`].
@@ -748,14 +776,23 @@ impl NetworkRecovery {
         self.wake_now.notify_waiters();
     }
 
+    /// Returns a future that resolves when [`Self::trigger_now`] is called.
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.wake_now.notified()
+    }
+
+    /// Computes the exponential backoff duration for `attempt` (`0`-based).
+    pub fn backoff_delay(&self, attempt: u32) -> Duration {
+        let shift = attempt.min(10);
+        self.min_delay
+            .saturating_mul(1u32 << shift)
+            .min(self.max_delay)
+    }
+
     /// Sleeps for the backoff duration corresponding to `attempt` (`0`-based), returning `true`
     /// if woken early by [`Self::trigger_now`].
     pub async fn wait_backoff(&self, attempt: u32) -> bool {
-        let shift = attempt.min(10);
-        let delay = self
-            .min_delay
-            .saturating_mul(1u32 << shift)
-            .min(self.max_delay);
+        let delay = self.backoff_delay(attempt);
         tokio::select! {
             _ = tokio::time::sleep(delay) => false,
             _ = self.wake_now.notified() => true,
@@ -824,5 +861,59 @@ mod tests {
                 status: TaskStatus::Syncing
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn clear_task_extended_logs_and_get_task_status() {
+        let tracker = StatusTracker::new();
+        tracker.init_task_status(7, TaskStatus::Syncing).await;
+        assert_eq!(tracker.get_task_status(7).await, Some(TaskStatus::Syncing));
+        assert_eq!(tracker.get_task_status(99).await, None);
+
+        let make_entry = |name: &str| ExtendedLog {
+            name: name.into(),
+            path: name.into(),
+            is_dir: 0,
+            file_size: Some(10),
+            progress: Some(0.5),
+            status: 2,
+            created_at: 0,
+            failed_code: 0,
+            action_code: 1,
+        };
+        tracker
+            .upsert_extended_log("upload:7:a.txt", make_entry("a.txt"))
+            .await;
+        tracker
+            .upsert_extended_log("download:7:b.txt", make_entry("b.txt"))
+            .await;
+        tracker
+            .upsert_extended_log("hydrate:7:c.txt", make_entry("c.txt"))
+            .await;
+        tracker
+            .upsert_extended_log("upload:8:keep.txt", make_entry("keep.txt"))
+            .await;
+        assert_eq!(tracker.get_extended_logs().await.len(), 4);
+
+        let mut rx = tracker.subscribe();
+        tracker.clear_task_extended_logs(7).await;
+        let rem = tracker.get_extended_logs().await;
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].name, "keep.txt");
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            EngineEvent::Progress { extended_logs } if extended_logs.len() == 1
+        ));
+    }
+
+    #[tokio::test]
+    async fn path_task_guard_unlocks_synchronously_outside_tokio_thread() {
+        let state = PathTaskState::default();
+        let guard = state.try_acquire(1, "docs/a.txt").await.unwrap();
+        assert!(state.is_active(1, "docs/a.txt").await);
+
+        std::thread::spawn(move || drop(guard)).join().unwrap();
+        assert!(!state.is_active(1, "docs/a.txt").await);
+        assert!(state.try_acquire(1, "docs/a.txt").await.is_some());
     }
 }

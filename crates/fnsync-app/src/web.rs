@@ -287,7 +287,15 @@ impl ApiError {
             CoreError::Constraint(m) if m == "exists_task_failed" => {
                 Self::conflict("exists_task_failed", "Account still has active sync tasks")
             }
-            CoreError::Constraint(m) => Self::conflict("constraint", m),
+            CoreError::Constraint(m) => {
+                if let Some(msg) = m.strip_prefix("path_overlap:") {
+                    Self::conflict("path_overlap", msg.trim())
+                } else if let Some(msg) = m.strip_prefix("nas_path_duplicate:") {
+                    Self::conflict("nas_path_duplicate", msg.trim())
+                } else {
+                    Self::conflict("constraint", m)
+                }
+            }
             CoreError::UnsupportedFnConnect => Self::bad_request(
                 "FN Connect (fnid) is unsupported; use Direct-IP or hostname",
             ),
@@ -993,19 +1001,39 @@ struct OauthAccountRequest {
     nas_name: Option<String>,
 }
 
-async fn post_accounts_oauth(
-    State(state): State<AppState>,
-    Json(req): Json<OauthAccountRequest>,
-) -> Result<Json<Value>, ApiError> {
-    let conn_type: ConnType = req
-        .conn_type
+fn resolve_account_connection_target(
+    store: &Store,
+    raw_conn_type: &str,
+    raw_address: &str,
+) -> Result<(ConnType, String), ApiError> {
+    let conn_type: ConnType = raw_conn_type
         .trim()
         .parse()
-        .map_err(|_| ApiError::bad_request(format!("invalid conn_type: {}", req.conn_type)))?;
+        .map_err(|_| ApiError::bad_request(format!("invalid conn_type: {raw_conn_type}")))?;
     if conn_type == ConnType::FnId {
         return Err(ApiError::from_core(CoreError::UnsupportedFnConnect));
     }
 
+    let raw_addr = raw_address.trim();
+    if raw_addr.is_empty() {
+        return Err(ApiError::bad_request("address is required"));
+    }
+
+    let use_tls = store
+        .get_setting("use_tls")
+        .ok()
+        .flatten()
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let (normalized_addr, _, _) =
+        resolve_direct_target(raw_addr, use_tls).map_err(ApiError::from_core)?;
+    Ok((conn_type, normalized_addr))
+}
+
+async fn post_accounts_oauth(
+    State(state): State<AppState>,
+    Json(req): Json<OauthAccountRequest>,
+) -> Result<Json<Value>, ApiError> {
     let raw_addr = req.address.trim();
     let username = req.username.trim();
     let machine_id = req.machine_id.trim();
@@ -1019,22 +1047,23 @@ async fn post_accounts_oauth(
         ));
     }
 
-    let use_tls = state
-        .store
-        .get_setting("use_tls")
-        .ok()
-        .flatten()
-        .map(|v| v != "0")
-        .unwrap_or(true);
-    let (normalized_addr, _, _) =
-        resolve_direct_target(raw_addr, use_tls).map_err(ApiError::from_core)?;
+    let (conn_type, normalized_addr) =
+        resolve_account_connection_target(&state.store, &req.conn_type, raw_addr)?;
 
     let existing = match state
         .store
         .get_nas_account_by_nas_id(machine_id)
         .map_err(ApiError::from_core)?
     {
-        Some(acc) => Some(acc),
+        Some(acc) => {
+            if acc.uid != req.uid {
+                return Err(ApiError::conflict(
+                    "account_conflict",
+                    "当前NAS已登录，不允许登录其它账号",
+                ));
+            }
+            Some(acc)
+        }
         None => match state
             .store
             .get_nas_account_by_address_and_username(&normalized_addr, username)
@@ -1124,29 +1153,8 @@ async fn put_account_connection(
     AxumPath(id): AxumPath<i64>,
     Json(req): Json<UpdateAccountConnectionRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let conn_type: ConnType = req
-        .conn_type
-        .trim()
-        .parse()
-        .map_err(|_| ApiError::bad_request(format!("invalid conn_type: {}", req.conn_type)))?;
-    if conn_type == ConnType::FnId {
-        return Err(ApiError::from_core(CoreError::UnsupportedFnConnect));
-    }
-
-    let raw_addr = req.address.trim();
-    if raw_addr.is_empty() {
-        return Err(ApiError::bad_request("address is required"));
-    }
-
-    let use_tls = state
-        .store
-        .get_setting("use_tls")
-        .ok()
-        .flatten()
-        .map(|v| v != "0")
-        .unwrap_or(true);
-    let (normalized_addr, _, _) =
-        resolve_direct_target(raw_addr, use_tls).map_err(ApiError::from_core)?;
+    let (conn_type, normalized_addr) =
+        resolve_account_connection_target(&state.store, &req.conn_type, &req.address)?;
 
     state
         .store
@@ -1450,7 +1458,12 @@ async fn get_tasks(State(state): State<AppState>) -> Result<Json<Vec<TaskView>>,
             .get_folder_filters(task.id)
             .map_err(ApiError::from_core)?;
         let summary = state.engine.get_task_summary(task.id).await;
-        let runtime_status = task.status;
+        let runtime_status = state
+            .engine
+            .get_task_live_status(task.id)
+            .await
+            .map(|s| s.as_i32())
+            .unwrap_or(task.status);
         out.push(TaskView {
             task,
             nas_name,
@@ -1860,7 +1873,7 @@ async fn get_task_remote_folders(
         let layers = items
             .into_iter()
             .filter(|i| i.is_dir)
-            .map(|i| {
+            .filter_map(|i| {
                 let rel = i
                     .path
                     .replace('\\', "/")
@@ -1868,14 +1881,17 @@ async fn get_task_remote_folders(
                     .unwrap_or(&i.path)
                     .trim_matches('/')
                     .to_string();
-                FolderLayerInfo {
+                if rel.is_empty() || rel == norm_parent {
+                    return None;
+                }
+                Some(FolderLayerInfo {
                     relative_path: rel,
                     parent_relative_path: norm_parent.clone(),
                     full_path: i.path,
                     name: i.name,
                     source: "nas".to_string(),
                     child_existence: fnsync_proto::models::ChildExistence::Unknown,
-                }
+                })
             })
             .collect::<Vec<_>>();
         return Ok(Json(layers));
@@ -1946,27 +1962,30 @@ async fn get_logs(
     State(state): State<AppState>,
     Query(q): Query<LogsQuery>,
 ) -> Result<Json<EnrichedQueryLogsResponse>, ApiError> {
-    let resp = state
-        .store
-        .query_logs(&GetLogsParams {
-            page: q.page.max(1),
-            page_size: Some(q.page_size.unwrap_or(50).clamp(1, 200)),
-            start_time: String::new(),
-            end_time: String::new(),
-            keyword: q.keyword,
-            action_code: q.action_code,
-            is_dir: None,
-            task_id: q.task_id,
-            status: q.status,
-        })
-        .map_err(ApiError::from_core)?;
-    let task_pc_paths: HashMap<i64, String> = state
-        .store
-        .get_all_tasks()
-        .map_err(ApiError::from_core)?
-        .into_iter()
-        .map(|t| (t.id, t.pc_path))
-        .collect();
+    let store = state.store.clone();
+    let params = GetLogsParams {
+        page: q.page.max(1),
+        page_size: Some(q.page_size.unwrap_or(50).clamp(1, 200)),
+        start_time: String::new(),
+        end_time: String::new(),
+        keyword: q.keyword,
+        action_code: q.action_code,
+        is_dir: None,
+        task_id: q.task_id,
+        status: q.status,
+    };
+    let (resp, task_pc_paths) = tokio::task::spawn_blocking(move || {
+        let resp = store.query_logs(&params)?;
+        let task_pc_paths: HashMap<i64, String> = store
+            .get_all_tasks()?
+            .into_iter()
+            .map(|t| (t.id, t.pc_path))
+            .collect();
+        Ok::<_, CoreError>((resp, task_pc_paths))
+    })
+    .await
+    .map_err(|e| ApiError::from_core(CoreError::InvalidState(format!("get_logs join error: {e}"))))?
+    .map_err(ApiError::from_core)?;
     let list = resp
         .list
         .into_iter()
@@ -2866,5 +2885,77 @@ mod tests {
         );
 
         state.shutdown_notify.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn oauth_rejects_different_uid_for_same_machine_id_with_409() {
+        let (_dir, state, base) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        let first = client
+            .post(format!("{base}/api/accounts/oauth"))
+            .json(&json!({
+                "conn_type": "ip",
+                "address": "127.0.0.1:5667",
+                "token": "tok-alice",
+                "secret": "sec-alice",
+                "long_token": "lt-alice",
+                "uid": 1000,
+                "username": "alice",
+                "machine_id": "machine-conflict-01",
+                "nas_name": "TestNAS"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let conflict = client
+            .post(format!("{base}/api/accounts/oauth"))
+            .json(&json!({
+                "conn_type": "ip",
+                "address": "127.0.0.1:5667",
+                "token": "tok-bob",
+                "secret": "sec-bob",
+                "long_token": "lt-bob",
+                "uid": 1001,
+                "username": "bob",
+                "machine_id": "machine-conflict-01",
+                "nas_name": "TestNAS"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let body: Value = conflict.json().await.unwrap();
+        assert_eq!(body["error"], "account_conflict");
+        assert_eq!(body["message"], "当前NAS已登录，不允许登录其它账号");
+
+        let stored = state
+            .store
+            .get_nas_account_by_nas_id("machine-conflict-01")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.uid, 1000);
+        assert_eq!(stored.username, "alice");
+
+        state.shutdown_notify.notify_waiters();
+    }
+
+    #[test]
+    fn constraint_error_prefixes_map_to_conflict_codes() {
+        let overlap = ApiError::from_core(CoreError::Constraint(
+            "path_overlap: directory overlaps".to_string(),
+        ));
+        assert_eq!(overlap.status, StatusCode::CONFLICT);
+        assert_eq!(overlap.code, "path_overlap");
+        assert_eq!(overlap.message, "directory overlaps");
+
+        let dup = ApiError::from_core(CoreError::Constraint(
+            "nas_path_duplicate: nas dir bound".to_string(),
+        ));
+        assert_eq!(dup.status, StatusCode::CONFLICT);
+        assert_eq!(dup.code, "nas_path_duplicate");
+        assert_eq!(dup.message, "nas dir bound");
     }
 }

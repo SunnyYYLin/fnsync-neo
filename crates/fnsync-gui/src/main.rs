@@ -2,9 +2,9 @@
 
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -25,7 +25,6 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Threading::{CreateMutexW, CREATE_NO_WINDOW};
-use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, ShellExecuteW,
     FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
@@ -46,16 +45,23 @@ const OAUTH_WINDOW_TITLE: &str = "飞牛 NAS 登录授权";
 const BAR_WINDOW_WIDTH: f64 = 400.0;
 const BAR_WINDOW_HEIGHT: f64 = 516.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuiMode {
+    Main,
+    Bar,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LaunchConfig {
     pub daemon_url: String,
-    pub mode: String,
+    pub mode: GuiMode,
     pub initial_tab: Option<String>,
     pub anchor_x: Option<i32>,
     pub anchor_y: Option<i32>,
 }
 
-struct OauthSubmitFlag(Arc<AtomicBool>);
+struct OauthSubmitFlag(Mutex<Option<Arc<AtomicBool>>>);
 
 struct SingleInstanceGuard(HANDLE);
 
@@ -130,8 +136,8 @@ where
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some("bar") => "bar".to_string(),
-        _ => "main".to_string(),
+        Some("bar") => GuiMode::Bar,
+        _ => GuiMode::Main,
     };
 
     let initial_tab = raw_tab
@@ -147,14 +153,29 @@ where
     }
 }
 
-/// Parses `--daemon-url <url>` or `--daemon-url=<url>` from CLI arguments,
-/// falling back to `http://127.0.0.1:18765` and trimming trailing `/`.
-pub fn parse_daemon_url_from_args<I, S>(args: I) -> String
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    parse_launch_config_from_args(args).daemon_url
+fn webview_data_dir(mode: GuiMode) -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let subdir = match mode {
+        GuiMode::Main => "webview-main",
+        GuiMode::Bar => "webview-bar",
+    };
+    let dir = base.join("FnSync").join(subdir);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn defer_app_exit(app: &tauri::AppHandle) {
+    let app_h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = tauri::async_runtime::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_millis(60));
+        })
+        .await;
+        app_h.exit(0);
+    });
 }
 
 /// Validates that a URL uses `http://` or `https://` and has a non-empty host.
@@ -181,11 +202,10 @@ pub fn validate_http_url(url: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn acquire_single_instance(mode: &str) -> Option<SingleInstanceGuard> {
-    let (mutex_str, window_title, is_bar) = if mode == "bar" {
-        (BAR_SINGLE_INSTANCE_MUTEX_NAME, BAR_WINDOW_TITLE, true)
-    } else {
-        (MAIN_SINGLE_INSTANCE_MUTEX_NAME, MAIN_WINDOW_TITLE, false)
+fn acquire_single_instance(mode: GuiMode) -> Option<SingleInstanceGuard> {
+    let (mutex_str, window_title, is_bar) = match mode {
+        GuiMode::Bar => (BAR_SINGLE_INSTANCE_MUTEX_NAME, BAR_WINDOW_TITLE, true),
+        GuiMode::Main => (MAIN_SINGLE_INSTANCE_MUTEX_NAME, MAIN_WINDOW_TITLE, false),
     };
     let mutex_name = to_wide_null(mutex_str);
     let handle = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) }.ok()?;
@@ -284,7 +304,10 @@ fn shell_execute_open(file: &str, params: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn pick_folder_com(initial_dir: Option<String>) -> Result<Option<String>, String> {
+fn pick_folder_com(
+    owner_hwnd: Option<usize>,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, String> {
     struct ComInit(bool);
     impl Drop for ComInit {
         fn drop(&mut self) {
@@ -329,7 +352,10 @@ fn pick_folder_com(initial_dir: Option<String>) -> Result<Option<String>, String
             }
         }
 
-        match dialog.Show(HWND::default()) {
+        let owner = owner_hwnd
+            .map(|raw| HWND(raw as *mut c_void))
+            .unwrap_or_default();
+        match dialog.Show(owner) {
             Ok(()) => {}
             Err(e) if e.code() == windows::core::HRESULT::from_win32(ERROR_CANCELLED.0) => {
                 return Ok(None);
@@ -351,7 +377,6 @@ fn pick_folder_com(initial_dir: Option<String>) -> Result<Option<String>, String
             .to_string()
             .map_err(|e| format!("Invalid UTF-16 path: {e}"));
         CoTaskMemFree(Some(raw_pwstr.0 as *const c_void));
-        let _unused: Option<*const ITEMIDLIST> = None;
         selected.map(Some)
     }
 }
@@ -383,18 +408,33 @@ fn open_main_gui(
     cmd.spawn()
         .map_err(|e| format!("Failed to launch main GUI: {e}"))?;
 
-    if state.mode == "bar" {
-        app.exit(0);
+    if state.mode == GuiMode::Bar {
+        if let Some(bar_win) = app.get_webview_window("bar") {
+            let _ = bar_win.hide();
+        }
+        defer_app_exit(&app);
     }
     Ok(())
 }
 
 #[tauri::command]
-async fn pick_local_folder(initial_dir: Option<String>) -> Result<Option<String>, String> {
-    let handle = std::thread::spawn(move || pick_folder_com(initial_dir));
-    handle
-        .join()
-        .map_err(|_| "Folder picker thread panicked".to_string())?
+async fn pick_local_folder(
+    window: tauri::WebviewWindow,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    let owner_hwnd = window
+        .hwnd()
+        .ok()
+        .map(|h| h.0 as usize)
+        .filter(|&raw| raw != 0);
+    let (tx, mut rx) = tauri::async_runtime::channel::<Result<Option<String>, String>>(1);
+    std::thread::spawn(move || {
+        let res = pick_folder_com(owner_hwnd, initial_dir);
+        let _ = tx.blocking_send(res);
+    });
+    rx.recv()
+        .await
+        .ok_or_else(|| "Folder picker thread terminated unexpectedly".to_string())?
 }
 
 #[tauri::command]
@@ -419,18 +459,53 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_oauth_window(app: tauri::AppHandle, url: String) -> Result<(), String> {
+async fn open_oauth_window(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, LaunchConfig>,
+    url: String,
+) -> Result<(), String> {
     let validated = validate_http_url(&url)?;
     let parsed_url: tauri::Url = validated
         .parse()
         .map_err(|e| format!("Invalid OAuth URL: {e}"))?;
 
+    let oauth_state = app.state::<OauthSubmitFlag>();
+
     if let Some(existing) = app.get_webview_window(OAUTH_WINDOW_LABEL) {
-        let _ = existing.close();
+        let already_closing = oauth_state
+            .0
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|f| f.load(Ordering::SeqCst)))
+            .unwrap_or(true);
+        if !already_closing && existing.navigate(parsed_url.clone()).is_ok() {
+            let _ = existing.show();
+            let _ = existing.set_focus();
+            return Ok(());
+        }
+        if let Ok(mut guard) = oauth_state.0.lock() {
+            if let Some(prev) = guard.take() {
+                prev.store(true, Ordering::SeqCst);
+            }
+        }
+        let _ = existing.destroy();
+        for _ in 0..25 {
+            if app.get_webview_window(OAUTH_WINDOW_LABEL).is_none() {
+                break;
+            }
+            let _ = tauri::async_runtime::spawn_blocking(|| {
+                std::thread::sleep(Duration::from_millis(10));
+            })
+            .await;
+        }
     }
 
-    let flag = app.state::<OauthSubmitFlag>().0.clone();
-    flag.store(false, Ordering::SeqCst);
+    let submitted = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = oauth_state.0.lock() {
+        if let Some(prev) = guard.replace(submitted.clone()) {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
 
     let oauth_win = WebviewWindowBuilder::new(
         &app,
@@ -441,13 +516,15 @@ fn open_oauth_window(app: tauri::AppHandle, url: String) -> Result<(), String> {
     .inner_size(800.0, 600.0)
     .decorations(true)
     .center()
+    .data_directory(webview_data_dir(state.mode))
     .build()
     .map_err(|e| format!("Failed to open OAuth window: {e}"))?;
 
     let app_handle = app.clone();
+    let win_submitted = submitted.clone();
     oauth_win.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { .. } = event {
-            if !flag.swap(true, Ordering::SeqCst) {
+            if !win_submitted.swap(true, Ordering::SeqCst) {
                 if let Some(main_win) = app_handle.get_webview_window("main") {
                     let _ = main_win.emit(
                         "oauth-result",
@@ -463,8 +540,11 @@ fn open_oauth_window(app: tauri::AppHandle, url: String) -> Result<(), String> {
 
 #[tauri::command]
 fn submit_oauth_result(app: tauri::AppHandle, data: serde_json::Value) -> Result<(), String> {
-    let flag = app.state::<OauthSubmitFlag>().0.clone();
-    flag.store(true, Ordering::SeqCst);
+    if let Ok(guard) = app.state::<OauthSubmitFlag>().0.lock() {
+        if let Some(flag) = guard.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
 
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.emit("oauth-result", data);
@@ -513,25 +593,26 @@ fn window_close(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(bar_win) = app.get_webview_window("bar") {
         let _ = bar_win.close();
     }
-    app.exit(0);
+    defer_app_exit(&app);
     Ok(())
 }
 
 fn main() {
     let launch_config = parse_launch_config_from_args(std::env::args());
 
-    let _single_instance = match acquire_single_instance(&launch_config.mode) {
+    let _single_instance = match acquire_single_instance(launch_config.mode) {
         Some(guard) => guard,
         None => std::process::exit(0),
     };
 
     let setup_config = launch_config.clone();
 
-    tauri::Builder::default()
+    if let Err(e) = tauri::Builder::default()
         .manage(launch_config)
-        .manage(OauthSubmitFlag(Arc::new(AtomicBool::new(false))))
+        .manage(OauthSubmitFlag(Mutex::new(None)))
         .setup(move |app| {
-            if setup_config.mode == "bar" {
+            let data_dir = webview_data_dir(setup_config.mode);
+            if setup_config.mode == GuiMode::Bar {
                 let bar_win =
                     WebviewWindowBuilder::new(app, "bar", WebviewUrl::App("index.html".into()))
                         .title(BAR_WINDOW_TITLE)
@@ -542,9 +623,10 @@ fn main() {
                         .skip_taskbar(true)
                         .focused(true)
                         .visible(false)
+                        .data_directory(data_dir)
                         .build()?;
 
-                let work = get_work_area(None, None);
+                let work = get_work_area(setup_config.anchor_x, setup_config.anchor_y);
                 let _ = bar_win.set_position(Position::Physical(PhysicalPosition::new(
                     work.left + 8,
                     work.top + 8,
@@ -577,6 +659,7 @@ fn main() {
                         .decorations(false)
                         .resizable(true)
                         .center()
+                        .data_directory(data_dir)
                         .build()?;
 
                 let app_handle = app.handle().clone();
@@ -607,7 +690,10 @@ fn main() {
             window_close,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running fnsync-gui");
+    {
+        eprintln!("fnsync-gui error: {e}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
@@ -617,19 +703,28 @@ mod tests {
     #[test]
     fn parse_daemon_url_defaults_and_trims() {
         assert_eq!(
-            parse_daemon_url_from_args(["fnsync-gui.exe"]),
+            parse_launch_config_from_args(["fnsync-gui.exe"]).daemon_url,
             "http://127.0.0.1:18765"
         );
         assert_eq!(
-            parse_daemon_url_from_args(["fnsync-gui.exe", "--daemon-url", "http://127.0.0.1:19999/"]),
+            parse_launch_config_from_args([
+                "fnsync-gui.exe",
+                "--daemon-url",
+                "http://127.0.0.1:19999/"
+            ])
+            .daemon_url,
             "http://127.0.0.1:19999"
         );
         assert_eq!(
-            parse_daemon_url_from_args(["fnsync-gui.exe", "--daemon-url=http://127.0.0.1:20000///"]),
+            parse_launch_config_from_args([
+                "fnsync-gui.exe",
+                "--daemon-url=http://127.0.0.1:20000///"
+            ])
+            .daemon_url,
             "http://127.0.0.1:20000"
         );
         assert_eq!(
-            parse_daemon_url_from_args(["fnsync-gui.exe", "--daemon-url", "   "]),
+            parse_launch_config_from_args(["fnsync-gui.exe", "--daemon-url", "   "]).daemon_url,
             "http://127.0.0.1:18765"
         );
     }
@@ -658,7 +753,7 @@ mod tests {
             parse_launch_config_from_args(["fnsync-gui.exe"]),
             LaunchConfig {
                 daemon_url: "http://127.0.0.1:18765".to_string(),
-                mode: "main".to_string(),
+                mode: GuiMode::Main,
                 initial_tab: None,
                 anchor_x: None,
                 anchor_y: None,
@@ -678,7 +773,7 @@ mod tests {
             ]),
             LaunchConfig {
                 daemon_url: "http://127.0.0.1:19999".to_string(),
-                mode: "bar".to_string(),
+                mode: GuiMode::Bar,
                 initial_tab: None,
                 anchor_x: Some(1820),
                 anchor_y: Some(1040),
@@ -695,7 +790,7 @@ mod tests {
             ]),
             LaunchConfig {
                 daemon_url: "http://127.0.0.1:18765".to_string(),
-                mode: "main".to_string(),
+                mode: GuiMode::Main,
                 initial_tab: Some("setting".to_string()),
                 anchor_x: None,
                 anchor_y: None,
@@ -719,6 +814,32 @@ mod tests {
             right: 2560,
             bottom: 1500,
         };
-        assert_eq!(compute_bar_window_position(work_hidpi, 2.25), (1633, 312));
+        assert_eq!(
+            compute_bar_window_position(work_hidpi, 2.25),
+            (1633, 312)
+        );
+    }
+
+    #[test]
+    fn webview_data_dir_separates_main_and_bar_and_mode_serializes_lowercase() {
+        let main_dir = webview_data_dir(GuiMode::Main);
+        let bar_dir = webview_data_dir(GuiMode::Bar);
+        assert_ne!(main_dir, bar_dir);
+        assert_eq!(
+            main_dir.file_name().and_then(|s| s.to_str()),
+            Some("webview-main")
+        );
+        assert_eq!(
+            bar_dir.file_name().and_then(|s| s.to_str()),
+            Some("webview-bar")
+        );
+
+        let bar_cfg = parse_launch_config_from_args(["fnsync-gui.exe", "--mode", "bar"]);
+        let json_val = serde_json::to_value(&bar_cfg).unwrap();
+        assert_eq!(json_val["mode"], "bar");
+
+        let main_cfg = parse_launch_config_from_args(["fnsync-gui.exe"]);
+        let main_json = serde_json::to_value(&main_cfg).unwrap();
+        assert_eq!(main_json["mode"], "main");
     }
 }

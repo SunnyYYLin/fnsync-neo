@@ -460,8 +460,8 @@ mod tests {
 
     #[test]
     fn to_rel_case_insensitive_preserves_filename_casing() {
-        let root = Path::new(r"c:\users\sunny\SyncRoot");
-        let full = Path::new(r"C:\Users\Sunny\syncroot\SubFolder\MyReport_V2.TXT");
+        let root = Path::new(r"c:\users\demo\SyncRoot");
+        let full = Path::new(r"C:\Users\demo\syncroot\SubFolder\MyReport_V2.TXT");
         let rel = strip_prefix_case_insensitive(root, full).unwrap();
         assert_eq!(rel, "SubFolder/MyReport_V2.TXT");
 

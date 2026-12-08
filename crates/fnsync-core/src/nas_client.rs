@@ -369,8 +369,12 @@ impl NasClient {
         let url = self.main_ws_url();
         let connector =
             build_ws_connector(self.config.tls, self.config.danger_accept_invalid_certs)?;
-        let (ws_stream, _) =
-            tokio_tungstenite::connect_async_tls_with_config(&url, None, false, connector).await?;
+        let (ws_stream, _) = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async_tls_with_config(&url, None, false, connector),
+        )
+        .await
+        .map_err(|_| CoreError::Timeout(format!("NAS main WS connect timed out: {url}")))??;
 
         let (mut ws_sink, mut ws_source) = ws_stream.split();
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Message>();

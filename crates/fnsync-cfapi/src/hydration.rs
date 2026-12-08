@@ -109,7 +109,8 @@ impl CfTransferSink {
             RequestKey: self.request_key,
         };
         let mut op_params = CF_OPERATION_PARAMETERS {
-            ParamSize: std::mem::size_of::<CF_OPERATION_PARAMETERS>() as u32,
+            ParamSize: (std::mem::offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
+                + std::mem::size_of::<CF_OPERATION_PARAMETERS_0_6>()) as u32,
             Anonymous: CF_OPERATION_PARAMETERS_0 {
                 TransferData: CF_OPERATION_PARAMETERS_0_6 {
                     Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
@@ -473,6 +474,9 @@ impl DemandWriter {
 
     /// Notifies CFAPI of a failed transfer using `ntstatus` (e.g., `STATUS_UNSUCCESSFUL`) and clears progress.
     pub fn fail(&mut self, ntstatus: i32) {
+        if self.finished {
+            return;
+        }
         self.finished = true;
         let written = self.bytes_written();
         let offset = self.start_offset + written as i64;
@@ -526,4 +530,14 @@ impl DemandWriter {
 #[allow(dead_code)]
 pub(crate) fn _is_valid_handle(handle: HANDLE) -> bool {
     !handle.is_invalid() && !handle.0.is_null()
+}
+
+const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001_u32 as i32;
+
+impl Drop for DemandWriter {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.fail(STATUS_UNSUCCESSFUL);
+        }
+    }
 }

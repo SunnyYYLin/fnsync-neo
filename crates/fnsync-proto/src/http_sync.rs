@@ -328,6 +328,30 @@ pub fn compute_md5_hex(data: &[u8]) -> String {
     to_lowercase_hex(&digest)
 }
 
+/// Incremental MD5 hasher for streaming large files without loading them into memory.
+#[derive(Clone, Debug, Default)]
+pub struct StreamingMd5 {
+    hasher: Md5,
+}
+
+impl StreamingMd5 {
+    /// Creates a new streaming MD5 hasher.
+    pub fn new() -> Self {
+        Self { hasher: Md5::new() }
+    }
+
+    /// Feeds a chunk of bytes into the MD5 digest.
+    pub fn update(&mut self, data: &[u8]) {
+        self.hasher.update(data);
+    }
+
+    /// Finalizes the digest and returns lowercase 32-char hex.
+    pub fn finalize_hex(self) -> String {
+        let digest = self.hasher.finalize();
+        to_lowercase_hex(&digest)
+    }
+}
+
 /// Returns the `fast_rsync` block size (`1 KiB` for `<= 100 MiB`, `1 MiB` otherwise).
 pub const fn rsync_block_size(file_size: u64) -> u32 {
     if file_size <= RSYNC_SMALL_FILE_THRESHOLD {

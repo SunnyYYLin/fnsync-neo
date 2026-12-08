@@ -439,11 +439,24 @@ impl CloudFilesHook for CloudFilesBridge {
         .map_err(|e| CoreError::InvalidState(format!("connect_sync_root join error: {e}")))?
         .map_err(cf_err_to_core)?;
 
-        let mut guard = self
-            .connections
-            .lock()
-            .map_err(|_| CoreError::InvalidState("connections mutex poisoned".into()))?;
-        guard.insert(task.id, connector);
+        let old = {
+            let mut guard = self
+                .connections
+                .lock()
+                .map_err(|_| CoreError::InvalidState("connections mutex poisoned".into()))?;
+            guard.insert(task.id, connector)
+        };
+        if let Some(old_conn) = old {
+            match tokio::task::spawn_blocking(move || old_conn.disconnect()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(task_id = task.id, "disconnect replaced connector failed: {e}");
+                }
+                Err(e) => {
+                    tracing::warn!(task_id = task.id, "disconnect replaced connector join error: {e}");
+                }
+            }
+        }
         Ok(())
     }
 

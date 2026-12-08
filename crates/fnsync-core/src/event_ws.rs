@@ -139,9 +139,12 @@ impl EventWsClient {
         }
 
         let connector = build_ws_connector(config.tls, config.danger_accept_invalid_certs)?;
-        let (mut ws_stream, http_resp) =
-            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
-                .await?;
+        let (mut ws_stream, http_resp) = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector),
+        )
+        .await
+        .map_err(|_| CoreError::Timeout("event WS connect timed out".into()))??;
 
         let server_version = http_resp
             .headers()
@@ -213,7 +216,9 @@ impl EventWsClient {
 
         // Step 3: Send HandshakeReq under post-ECDH AEAD and collect HandshakeResp / HandshakePerm.
         let hs_frame = post_ecdh.encrypt_ws_message(&WsMessage::handshake_req())?;
-        ws_stream.send(Message::Binary(hs_frame)).await?;
+        ws_send_with_timeout(&mut ws_stream, Message::Binary(hs_frame))
+            .await
+            .map_err(|e| CoreError::InvalidState(format!("handshake send failed: {e}")))?;
 
         let mut nas_id = String::new();
         let mut has_exists = false;
@@ -245,7 +250,11 @@ impl EventWsClient {
                         }
                         Some(ws_message::Action::Ping(_)) => {
                             let pong = post_ecdh.encrypt_ws_message(&WsMessage::pong())?;
-                            ws_stream.send(Message::Binary(pong)).await?;
+                            ws_send_with_timeout(&mut ws_stream, Message::Binary(pong))
+                                .await
+                                .map_err(|e| {
+                                    CoreError::InvalidState(format!("handshake pong send failed: {e}"))
+                                })?;
                         }
                         _ => {}
                     }
@@ -282,16 +291,19 @@ impl EventWsClient {
             let (mut ws_sink, mut ws_source) = ws_stream.split();
             let mut current_hb = hb_min;
             let mut hb_deadline = tokio::time::Instant::now() + current_hb;
+            let mut last_rx = tokio::time::Instant::now();
+            let dead_after = hb_max.saturating_mul(2);
 
             loop {
                 if *shutdown_rx.borrow_and_update() {
-                    let _ = ws_sink.send(Message::Close(None)).await;
+                    let _ = ws_send_with_timeout(&mut ws_sink, Message::Close(None)).await;
                     break;
                 }
+                let dead_deadline = last_rx + dead_after;
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.changed() => {
-                        let _ = ws_sink.send(Message::Close(None)).await;
+                        let _ = ws_send_with_timeout(&mut ws_sink, Message::Close(None)).await;
                         break;
                     }
                     maybe_out = outbound_rx.recv() => {
@@ -299,8 +311,8 @@ impl EventWsClient {
                             Some(msg) => {
                                 match aead_loop.encrypt_ws_message(&msg) {
                                     Ok(frame) => {
-                                        if ws_sink.send(Message::Binary(frame)).await.is_err() {
-                                            let _ = incoming_tx.send(EventWsIncoming::Disconnected("ws send failed".into()));
+                                        if let Err(err) = ws_send_with_timeout(&mut ws_sink, Message::Binary(frame)).await {
+                                            let _ = incoming_tx.send(EventWsIncoming::Disconnected(err));
                                             break;
                                         }
                                         current_hb = hb_min;
@@ -317,8 +329,9 @@ impl EventWsClient {
                     maybe_in = ws_source.next() => {
                         match maybe_in {
                             Some(Ok(Message::Binary(bin))) => {
+                                last_rx = tokio::time::Instant::now();
                                 current_hb = hb_min;
-                                hb_deadline = tokio::time::Instant::now() + current_hb;
+                                hb_deadline = last_rx + current_hb;
                                 match aead_loop.decrypt_ws_message(&bin) {
                                     Ok(ws_msg) => {
                                         match ws_msg.action {
@@ -335,7 +348,10 @@ impl EventWsClient {
                                             Some(ws_message::Action::HandshakePerm(_)) => {}
                                             Some(ws_message::Action::Ping(_)) => {
                                                 if let Ok(pong) = aead_loop.encrypt_ws_message(&WsMessage::pong()) {
-                                                    let _ = ws_sink.send(Message::Binary(pong)).await;
+                                                    if let Err(err) = ws_send_with_timeout(&mut ws_sink, Message::Binary(pong)).await {
+                                                        let _ = incoming_tx.send(EventWsIncoming::Disconnected(err));
+                                                        break;
+                                                    }
                                                 }
                                             }
                                             Some(ws_message::Action::Pong(_)) => {}
@@ -353,11 +369,16 @@ impl EventWsClient {
                                 }
                             }
                             Some(Ok(Message::Ping(p))) => {
+                                last_rx = tokio::time::Instant::now();
                                 current_hb = hb_min;
-                                hb_deadline = tokio::time::Instant::now() + current_hb;
-                                let _ = ws_sink.send(Message::Pong(p)).await;
+                                hb_deadline = last_rx + current_hb;
+                                if let Err(err) = ws_send_with_timeout(&mut ws_sink, Message::Pong(p)).await {
+                                    let _ = incoming_tx.send(EventWsIncoming::Disconnected(err));
+                                    break;
+                                }
                             }
                             Some(Ok(Message::Pong(_))) => {
+                                last_rx = tokio::time::Instant::now();
                                 hb_deadline = tokio::time::Instant::now() + current_hb;
                             }
                             Some(Ok(Message::Close(_))) => {
@@ -372,19 +393,35 @@ impl EventWsClient {
                                 let _ = incoming_tx.send(EventWsIncoming::Disconnected("ws eof".into()));
                                 break;
                             }
-                            Some(Ok(_)) => {}
+                            Some(Ok(_)) => {
+                                last_rx = tokio::time::Instant::now();
+                            }
                         }
                     }
                     _ = tokio::time::sleep_until(hb_deadline) => {
+                        if last_rx.elapsed() >= dead_after {
+                            let _ = incoming_tx.send(EventWsIncoming::Disconnected(format!(
+                                "event ws silent for > {}s",
+                                dead_after.as_secs()
+                            )));
+                            break;
+                        }
                         if let Ok(ping) = aead_loop.encrypt_ws_message(&WsMessage::ping()) {
-                            if ws_sink.send(Message::Binary(ping)).await.is_err() {
-                                let _ = incoming_tx.send(EventWsIncoming::Disconnected("heartbeat send failed".into()));
+                            if let Err(err) = ws_send_with_timeout(&mut ws_sink, Message::Binary(ping)).await {
+                                let _ = incoming_tx.send(EventWsIncoming::Disconnected(format!("heartbeat send failed: {err}")));
                                 break;
                             }
                         }
                         // Adaptive idle backoff: slowly relax heartbeat when quiet (0 busy polling).
                         current_hb = (current_hb * 2).min(hb_max);
                         hb_deadline = tokio::time::Instant::now() + current_hb;
+                    }
+                    _ = tokio::time::sleep_until(dead_deadline) => {
+                        let _ = incoming_tx.send(EventWsIncoming::Disconnected(format!(
+                            "event ws silent for > {}s",
+                            dead_after.as_secs()
+                        )));
+                        break;
                     }
                 }
             }
@@ -603,5 +640,16 @@ impl SharedSyncSession {
             g.server_settings,
             g.server_version.clone(),
         )
+    }
+}
+
+async fn ws_send_with_timeout<S>(ws_sink: &mut S, msg: Message) -> Result<(), String>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    match tokio::time::timeout(Duration::from_secs(10), ws_sink.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("ws send timed out after 10s".to_string()),
     }
 }

@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use fast_rsync::{apply as rsync_apply, diff as rsync_diff, Signature, SignatureOptions};
 use fnsync_proto::http_sync::{
-    compute_md5_hex, normalize_slashes, rsync_signature_options, TravelType,
+    compute_md5_hex, normalize_slashes, rsync_signature_options, StreamingMd5, TravelType,
 };
 use fnsync_proto::models::{ChildExistence, FolderLayerInfo};
 use fnsync_proto::pb::{travel_node, FilterRule, TravelDirAttr};
@@ -20,6 +20,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::error::{CoreError, CoreResult};
 use crate::hooks::HydrationSink;
 use crate::sync_client::{GenApplyRequest, SyncClient, SyncResponseMeta};
+
+/// Maximum file size (`64 MiB`) eligible for in-memory `fast_rsync` diff/apply.
+///
+/// Files larger than this cap always stream from/to disk in 256 KiB chunks.
+pub const RSYNC_MAX_IN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+const STREAM_CHUNK_SIZE: usize = 262_144;
 
 /// Options for [`upload_file`].
 #[derive(Clone, Debug, Default)]
@@ -133,16 +139,19 @@ pub async fn upload_file_with_progress(
     opts: UploadOptions,
     progress_cb: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
 ) -> CoreResult<UploadOutcome> {
-    let (fmtime_secs, file_ct_secs, local_bytes) = read_local_file_with_retry(local_path).await?;
-    let checksum = compute_md5_hex(&local_bytes);
+    let scan = scan_local_file_md5_with_retry(local_path).await?;
 
     let mut delta_body: Option<Bytes> = None;
     let mut used_rsync = false;
     let mut diff_md5 = None;
 
-    if opts.use_rsync && opts.sync_base_version.is_some() {
+    if opts.use_rsync
+        && opts.sync_base_version.is_some()
+        && scan.file_size <= RSYNC_MAX_IN_MEMORY_BYTES
+    {
         if let Ok(sig_resp) = client.gen_sign(remote_path).await {
             if let Ok(sig) = Signature::deserialize(sig_resp.signature_bytes) {
+                let local_bytes = read_small_file_with_retry(local_path, RSYNC_MAX_IN_MEMORY_BYTES).await?;
                 let indexed = sig.index();
                 let mut delta = Vec::new();
                 if rsync_diff(&indexed, &local_bytes, &mut delta).is_ok()
@@ -156,27 +165,34 @@ pub async fn upload_file_with_progress(
         }
     }
 
-    let body = match delta_body {
-        Some(delta) => delta,
-        None => Bytes::from(local_bytes),
+    let (body, body_file, bytes_sent) = match delta_body {
+        Some(delta) => {
+            let len = delta.len() as u64;
+            (delta, None, len)
+        }
+        None => (
+            Bytes::new(),
+            Some((local_path.to_path_buf(), scan.file_size)),
+            scan.file_size,
+        ),
     };
 
     let req = GenApplyRequest {
         remote_path: remote_path.to_string(),
         sync_base_version: opts.sync_base_version,
-        checksum,
+        checksum: scan.checksum,
         offset: 0,
-        fmtime_secs,
-        file_ct_secs,
+        fmtime_secs: scan.fmtime_secs,
+        file_ct_secs: scan.file_ct_secs,
         path_generation: opts.path_generation,
         need_rsync: used_rsync,
         diff_md5,
         content_version: opts.content_version,
         body,
+        body_file,
         progress_cb,
     };
 
-    let bytes_sent = req.body.len() as u64;
     let resp_meta = match client.gen_apply(req.clone()).await {
         Ok(m) => m,
         Err(CoreError::StaleRenamedPath(_)) => {
@@ -220,8 +236,13 @@ pub async fn download_to_file(
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    // Attempt `POST /sync/gendiff` delta path when local base file exists.
-    if opts.use_rsync_if_local_exists && local_path.exists() {
+    // Attempt `POST /sync/gendiff` delta path when local base file exists and is within the 64 MiB rsync cap.
+    let eligible_for_in_memory_rsync = opts.use_rsync_if_local_exists
+        && opts.expected_size.is_none_or(|s| s <= RSYNC_MAX_IN_MEMORY_BYTES)
+        && tokio::fs::metadata(local_path)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() <= RSYNC_MAX_IN_MEMORY_BYTES);
+    if eligible_for_in_memory_rsync {
         let local_bytes = tokio::fs::read(local_path).await?;
         let sig_opts: SignatureOptions = rsync_signature_options(local_bytes.len() as u64);
         let sig = Signature::calculate(&local_bytes, sig_opts);
@@ -614,19 +635,93 @@ fn staging_path_for(target: &Path) -> std::path::PathBuf {
     target.with_file_name(format!(".{name}.fnsync_tmp"))
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn MoveFileExW(
+        lpExistingFileName: *const u16,
+        lpNewFileName: *const u16,
+        dwFlags: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn to_wide_null(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 async fn atomic_replace_file(staging: &Path, target: &Path) -> CoreResult<()> {
-    if target.exists() {
-        let _ = tokio::fs::remove_file(target).await;
+    #[cfg(windows)]
+    {
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const BACKOFF_MS: [u64; 4] = [50, 100, 200, 400];
+
+        let src_wide = Arc::new(to_wide_null(staging));
+        let dst_wide = Arc::new(to_wide_null(target));
+        let mut attempt = 0usize;
+        loop {
+            let src = Arc::clone(&src_wide);
+            let dst = Arc::clone(&dst_wide);
+            let res = tokio::task::spawn_blocking(move || {
+                // SAFETY: `src` and `dst` are valid null-terminated UTF-16 buffers kept alive across the call.
+                let ok = unsafe {
+                    MoveFileExW(
+                        src.as_ptr(),
+                        dst.as_ptr(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    )
+                };
+                if ok != 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            })
+            .await
+            .map_err(|e| CoreError::InvalidState(format!("atomic replace join error: {e}")))?;
+
+            match res {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(ERROR_SHARING_VIOLATION) | Some(ERROR_ACCESS_DENIED)
+                    ) && attempt < BACKOFF_MS.len() =>
+                {
+                    let delay_ms = BACKOFF_MS[attempt];
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                Err(err) => return Err(CoreError::Io(err)),
+            }
+        }
     }
-    tokio::fs::rename(staging, target).await?;
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        tokio::fs::rename(staging, target).await?;
+        Ok(())
+    }
 }
 
 fn apply_remote_timestamps(path: &Path, fmtime_secs: Option<u64>) -> CoreResult<()> {
     let Some(secs) = fmtime_secs else {
         return Ok(());
     };
-    let mtime = UNIX_EPOCH + Duration::from_secs(secs);
+    let Some(mtime) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) else {
+        tracing::warn!(
+            path = %path.display(),
+            secs,
+            "remote fmtime out of SystemTime range; skipping timestamp update"
+        );
+        return Ok(());
+    };
     let file = std::fs::OpenOptions::new().write(true).open(path)?;
     file.set_modified(mtime)?;
     Ok(())
@@ -641,8 +736,16 @@ fn is_transient_file_lock(err: &std::io::Error) -> bool {
         || err.kind() == std::io::ErrorKind::PermissionDenied
 }
 
-async fn try_read_file_and_meta(local_path: &Path) -> std::io::Result<(u64, u64, Vec<u8>)> {
-    let meta = tokio::fs::metadata(local_path).await?;
+struct LocalFileScan {
+    fmtime_secs: u64,
+    file_ct_secs: u64,
+    file_size: u64,
+    checksum: String,
+}
+
+async fn try_scan_local_file_md5(local_path: &Path) -> std::io::Result<LocalFileScan> {
+    let mut file = tokio::fs::File::open(local_path).await?;
+    let meta = file.metadata().await?;
     let fmtime_secs = meta
         .modified()
         .ok()
@@ -653,19 +756,32 @@ async fn try_read_file_and_meta(local_path: &Path) -> std::io::Result<(u64, u64,
         .ok()
         .and_then(system_time_to_unix_secs)
         .unwrap_or(fmtime_secs);
-    let mut local_bytes = Vec::with_capacity(meta.len() as usize);
-    tokio::fs::File::open(local_path)
-        .await?
-        .read_to_end(&mut local_bytes)
-        .await?;
-    Ok((fmtime_secs, file_ct_secs, local_bytes))
+
+    let mut hasher = StreamingMd5::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+    let mut total_bytes = 0u64;
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total_bytes += n as u64;
+    }
+
+    Ok(LocalFileScan {
+        fmtime_secs,
+        file_ct_secs,
+        file_size: total_bytes,
+        checksum: hasher.finalize_hex(),
+    })
 }
 
-async fn read_local_file_with_retry(local_path: &Path) -> CoreResult<(u64, u64, Vec<u8>)> {
+async fn scan_local_file_md5_with_retry(local_path: &Path) -> CoreResult<LocalFileScan> {
     const LOCK_RETRY_BACKOFF_MS: [u64; 4] = [200, 500, 1000, 2000];
     let mut attempt = 0usize;
     loop {
-        match try_read_file_and_meta(local_path).await {
+        match try_scan_local_file_md5(local_path).await {
             Ok(res) => return Ok(res),
             Err(e) if is_transient_file_lock(&e) && attempt < LOCK_RETRY_BACKOFF_MS.len() => {
                 let delay_ms = LOCK_RETRY_BACKOFF_MS[attempt];
@@ -675,8 +791,39 @@ async fn read_local_file_with_retry(local_path: &Path) -> CoreResult<(u64, u64, 
                     attempt,
                     delay_ms,
                     error = %e,
-                    "local file locked/in-use; retrying read"
+                    "local file locked/in-use; retrying streaming MD5 scan"
                 );
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(e) => return Err(CoreError::Io(e)),
+        }
+    }
+}
+
+async fn read_small_file_with_retry(local_path: &Path, max_bytes: u64) -> CoreResult<Vec<u8>> {
+    const LOCK_RETRY_BACKOFF_MS: [u64; 4] = [200, 500, 1000, 2000];
+    let mut attempt = 0usize;
+    loop {
+        let res: std::io::Result<Vec<u8>> = async {
+            let mut file = tokio::fs::File::open(local_path).await?;
+            let meta = file.metadata().await?;
+            if meta.len() > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::FileTooLarge,
+                    "file exceeds in-memory rsync cap",
+                ));
+            }
+            let mut buf = Vec::with_capacity(meta.len() as usize);
+            file.read_to_end(&mut buf).await?;
+            Ok(buf)
+        }
+        .await;
+
+        match res {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) if is_transient_file_lock(&e) && attempt < LOCK_RETRY_BACKOFF_MS.len() => {
+                let delay_ms = LOCK_RETRY_BACKOFF_MS[attempt];
+                attempt += 1;
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             Err(e) => return Err(CoreError::Io(e)),
@@ -698,5 +845,25 @@ mod tests {
         assert!(is_transient_file_lock(&perm));
         let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
         assert!(!is_transient_file_lock(&not_found));
+    }
+
+    #[test]
+    fn apply_remote_timestamps_ignores_out_of_range_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ts.bin");
+        std::fs::write(&path, b"hello").unwrap();
+        apply_remote_timestamps(&path, Some(u64::MAX)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn atomic_replace_file_overwrites_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let staging = staging_path_for(&target);
+        tokio::fs::write(&target, b"old-content").await.unwrap();
+        tokio::fs::write(&staging, b"new-content").await.unwrap();
+        atomic_replace_file(&staging, &target).await.unwrap();
+        assert!(!staging.exists());
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), b"new-content");
     }
 }

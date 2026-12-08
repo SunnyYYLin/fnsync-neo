@@ -233,6 +233,13 @@ pub fn verify_hmac_signed(secret_b64: &str, signed_payload: &str) -> Result<Stri
     if signed_payload.len() <= HMAC_B64_LEN {
         return Err(ProtoError::HmacVerify("signed payload too short".into()));
     }
+    if !signed_payload.is_char_boundary(HMAC_B64_LEN)
+        || !signed_payload.as_bytes()[..HMAC_B64_LEN].is_ascii()
+    {
+        return Err(ProtoError::HmacVerify(
+            "invalid HMAC signature prefix".into(),
+        ));
+    }
     let (sig_b64, body) = signed_payload.split_at(HMAC_B64_LEN);
     let key = B64_STANDARD.decode(secret_b64.trim())?;
     let sig_bytes = B64_STANDARD.decode(sig_b64)?;
@@ -761,4 +768,22 @@ pub struct OauthResultEvent {
     /// Optional credential payload on `code == 0`.
     #[serde(default)]
     pub data: Option<OauthResultData>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_hmac_signed_rejects_multibyte_chinese_payload_without_panic() {
+        let secret_b64 = B64_STANDARD.encode(b"0123456789abcdef0123456789abcdef");
+        // 15 Chinese chars = 45 UTF-8 bytes; byte index 44 falls inside the 15th char.
+        let chinese_payload = "中文测试负载数据验证不崩溃一二三四五六七";
+        assert!(chinese_payload.len() > 44);
+        assert!(!chinese_payload.is_char_boundary(44));
+
+        let err = verify_hmac_signed(&secret_b64, chinese_payload)
+            .expect_err("non-ASCII prefix splitting UTF-8 boundary must return Err, not panic");
+        assert!(matches!(err, ProtoError::HmacVerify(_)));
+    }
 }

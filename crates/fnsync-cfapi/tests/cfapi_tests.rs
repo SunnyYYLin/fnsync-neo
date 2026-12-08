@@ -323,8 +323,10 @@ fn registrar_and_connector_constants_match_re_spec() {
     cfg.validate().expect("temp_dir should validate");
 
     let spec = build_cf_sync_registration(&cfg);
-    assert_eq!(spec.registration.ProviderId, guid);
-    assert_eq!(spec.registration.SyncRootIdentityLength, SYNC_ROOT_CONTEXT.len() as u32);
+    let reg = spec.registration();
+    assert_eq!(reg.ProviderId, guid);
+    assert_eq!(reg.SyncRootIdentityLength, SYNC_ROOT_CONTEXT.len() as u32);
+    assert_eq!(spec.in_sync_policy(), SYNC_ROOT_IN_SYNC_POLICY);
     assert_eq!(spec.policies.Hydration.Primary, CF_HYDRATION_POLICY_FULL);
     assert_eq!(spec.policies.Population.Primary, CF_POPULATION_POLICY_FULL);
     assert_eq!(spec.policies.InSync.0, SYNC_ROOT_IN_SYNC_POLICY);
@@ -501,4 +503,116 @@ fn named_pipe_server_round_trip_and_multiclient_stress() {
     // Clean shutdown
     server.stop();
     thread::sleep(Duration::from_millis(20));
+}
+
+#[test]
+fn placeholder_info_from_raw_buffer_handles_60_to_63_byte_headers_safely() {
+    let header_len = std::mem::offset_of!(CF_PLACEHOLDER_STANDARD_INFO, FileIdentity);
+    assert_eq!(header_len, 60);
+
+    let std_info = CF_PLACEHOLDER_STANDARD_INFO {
+        OnDiskDataSize: 4096,
+        ValidatedDataSize: 4096,
+        ModifiedDataSize: 0,
+        PinState: windows::Win32::Storage::CloudFilters::CF_PIN_STATE(1),
+        InSyncState: windows::Win32::Storage::CloudFilters::CF_IN_SYNC_STATE(1),
+        FileId: 12345,
+        SyncRootFileId: 67890,
+        FileIdentityLength: 0,
+        ..Default::default()
+    };
+
+    for buf_len in 60..=63 {
+        let mut raw = vec![0u8; buf_len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&std_info as *const CF_PLACEHOLDER_STANDARD_INFO).cast::<u8>(),
+                raw.as_mut_ptr(),
+                header_len,
+            );
+        }
+        let parsed = CfPlaceholderInfo::from_raw_buffer(&raw)
+            .expect("60..=63 byte header without OOB read should parse cleanly");
+        assert_eq!(parsed.on_disk_data_size, 4096);
+        assert_eq!(parsed.file_id, 12345);
+        assert_eq!(parsed.sync_root_file_id, 67890);
+        assert_eq!(parsed.pin_state, CfPinState::Pinned);
+        assert_eq!(parsed.in_sync_state, CfInSyncState::InSync);
+        assert!(parsed.file_identity.is_empty());
+    }
+
+    let too_short = vec![0u8; header_len - 1];
+    assert!(matches!(
+        CfPlaceholderInfo::from_raw_buffer(&too_short),
+        Err(CfError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn cf_sync_registration_spec_constructs_valid_pointers_on_demand() {
+    let temp_dir = std::env::temp_dir();
+    let mut cfg = SyncRootConfig::new("FnSyncTest!Spec", "FnSync Spec", &temp_dir);
+    cfg.provider_name = "FnSyncProvider".to_string();
+    cfg.version = "2.1.0".to_string();
+    cfg.context = b"ctx-payload".to_vec();
+
+    let spec = build_cf_sync_registration(&cfg);
+    let reg = spec.registration();
+    unsafe {
+        assert_eq!(reg.ProviderName.to_string().unwrap(), "FnSyncProvider");
+        assert_eq!(reg.ProviderVersion.to_string().unwrap(), "2.1.0");
+        assert_eq!(reg.SyncRootIdentityLength, b"ctx-payload".len() as u32);
+        let ctx_slice = std::slice::from_raw_parts(
+            reg.SyncRootIdentity.cast::<u8>(),
+            reg.SyncRootIdentityLength as usize,
+        );
+        assert_eq!(ctx_slice, b"ctx-payload");
+    }
+
+    // Moving `spec` must keep `registration()` pointing to valid owned buffers.
+    let moved_spec = spec;
+    let moved_reg = moved_spec.registration();
+    unsafe {
+        assert_eq!(moved_reg.ProviderName.to_string().unwrap(), "FnSyncProvider");
+    }
+
+    cfg.context.clear();
+    let empty_spec = build_cf_sync_registration(&cfg);
+    let empty_reg = empty_spec.registration();
+    assert!(empty_reg.SyncRootIdentity.is_null());
+    assert_eq!(empty_reg.SyncRootIdentityLength, 0);
+}
+
+#[test]
+fn demand_writer_fail_is_idempotent_and_drop_fails_unfinished_writer() {
+    let sink = MockSink::recording();
+    let progress = MockProgress::new();
+    {
+        let mut writer = DemandWriter::with_sink(
+            Box::new(Arc::clone(&sink)),
+            Some(Box::new(Arc::clone(&progress))),
+            1024,
+            0,
+        )
+        .unwrap();
+        writer.fail(0xC000_0001_u32 as i32);
+        writer.fail(0xC000_0001_u32 as i32);
+    }
+    assert_eq!(sink.chunks.lock().unwrap().len(), 1);
+    assert_eq!(progress.updates.lock().unwrap().len(), 1);
+
+    // Dropping without calling `finish` or `fail` emits one failure completion.
+    let drop_sink = MockSink::recording();
+    {
+        let _writer = DemandWriter::with_sink(
+            Box::new(Arc::clone(&drop_sink)),
+            None,
+            512,
+            0,
+        )
+        .unwrap();
+    }
+    let drop_chunks = drop_sink.chunks.lock().unwrap();
+    assert_eq!(drop_chunks.len(), 1);
+    assert_eq!(drop_chunks[0].2, 0xC000_0001_u32 as i32);
 }

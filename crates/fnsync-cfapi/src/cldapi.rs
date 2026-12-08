@@ -389,28 +389,48 @@ impl CldApi {
 
     /// Calls `CfGetPlaceholderInfo` (`CF_PLACEHOLDER_INFO_STANDARD`) and returns [`CfPlaceholderInfo`].
     pub fn get_placeholder_info(&self, file_handle: HANDLE) -> CfResult<CfPlaceholderInfo> {
+        const MAX_PLACEHOLDER_INFO_BYTES: usize = 64 * 1024;
         let mut buf_len = 512usize;
         loop {
-            let mut buffer = vec![0u8; buf_len];
+            let word_count = buf_len.div_ceil(std::mem::size_of::<u64>());
+            let mut aligned_buf = vec![0u64; word_count];
             let mut returned = 0u32;
             let hr = unsafe {
                 (self.cf_get_placeholder_info)(
                     file_handle,
                     windows::Win32::Storage::CloudFilters::CF_PLACEHOLDER_INFO_STANDARD,
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len() as u32,
+                    aligned_buf.as_mut_ptr().cast(),
+                    buf_len as u32,
                     &mut returned,
                 )
             };
             // ERROR_MORE_DATA (0x800700ea) or STATUS_BUFFER_TOO_SMALL (0x8007007a)
             if hr.0 == 0x8007_00ea_u32 as i32 || hr.0 == 0x8007_007a_u32 as i32 {
-                buf_len = (returned as usize).max(buf_len * 2);
+                if buf_len >= MAX_PLACEHOLDER_INFO_BYTES {
+                    return Err(CfError::from_hresult("CfGetPlaceholderInfo", hr));
+                }
+                let next_len = (returned as usize)
+                    .max(buf_len * 2)
+                    .min(MAX_PLACEHOLDER_INFO_BYTES);
+                if next_len <= buf_len {
+                    return Err(CfError::from_hresult("CfGetPlaceholderInfo", hr));
+                }
+                buf_len = next_len;
                 continue;
             }
             if hr.is_err() {
                 return Err(CfError::from_hresult("CfGetPlaceholderInfo", hr));
             }
-            return CfPlaceholderInfo::from_raw_buffer(&buffer[..returned as usize]);
+            let returned_len = returned as usize;
+            if returned_len > buf_len {
+                return Err(CfError::InvalidArgument(format!(
+                    "CfGetPlaceholderInfo returned length {returned_len} exceeds buffer length {buf_len}"
+                )));
+            }
+            let byte_slice = unsafe {
+                std::slice::from_raw_parts(aligned_buf.as_ptr().cast::<u8>(), returned_len)
+            };
+            return CfPlaceholderInfo::from_raw_buffer(byte_slice);
         }
     }
 
@@ -757,7 +777,12 @@ impl CfPlaceholderInfo {
             )));
         }
 
-        let info = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<CF_PLACEHOLDER_STANDARD_INFO>()) };
+        let mut raw_header = [0u8; std::mem::size_of::<CF_PLACEHOLDER_STANDARD_INFO>()];
+        let copy_header_len = buf.len().min(raw_header.len());
+        raw_header[..copy_header_len].copy_from_slice(&buf[..copy_header_len]);
+        let info = unsafe {
+            std::ptr::read_unaligned(raw_header.as_ptr().cast::<CF_PLACEHOLDER_STANDARD_INFO>())
+        };
         let id_len = info.FileIdentityLength as usize;
         let available = buf.len().saturating_sub(header_size);
         let copy_len = id_len.min(available);

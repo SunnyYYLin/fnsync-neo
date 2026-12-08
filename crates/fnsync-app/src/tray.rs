@@ -13,7 +13,7 @@ use fnsync_core::SyncEngine;
 use fnsync_proto::models::{SyncTotalStatus, TaskStatus};
 use tokio::sync::Notify;
 use windows::core::{PCSTR, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -24,14 +24,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadImageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA,
-    HICON, ICONINFO, IMAGE_ICON, LR_LOADFROMFILE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    SM_CXSMICON, SM_CYSMICON, SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IsWindow, KillTimer, LoadImageW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW,
+    CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, IMAGE_ICON, LR_LOADFROMFILE, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, SW_RESTORE, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_CREATE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::web::{open_url_in_browser, status_label};
@@ -46,7 +46,10 @@ const TIMER_TRAY_ANIM: usize = 2;
 const SINGLE_CLICK_DELAY_MS: u32 = 220;
 const TRAY_ANIM_INTERVAL_MS: u32 = 180;
 const TRAY_ANIM_FRAME_COUNT: usize = 4;
+const MAIN_WINDOW_TITLE: &str = "飞牛同步";
 const BAR_WINDOW_TITLE: &str = "飞牛同步状态";
+const TRAY_WINDOW_CLASS: &str = "FnSyncArm64TrayWindow";
+const TRAY_WINDOW_TITLE: &str = "FnSync ARM64";
 
 const IDM_STATUS_HEADER: usize = 1000;
 const IDM_OPEN_DASHBOARD: usize = 1001;
@@ -114,7 +117,7 @@ pub fn toggle_bar_popup(dashboard_url: &str, x: i32, y: i32) -> Result<(), Strin
 /// Brings an already-open `fnsync-gui` window to the foreground, launches `<exe_dir>\fnsync-gui.exe`
 /// if present, or falls back to opening the Web Dashboard in the default browser.
 pub fn open_gui_or_dashboard(dashboard_url: &str) -> Result<(), String> {
-    let title_w = to_wide_null("飞牛同步");
+    let title_w = to_wide_null(MAIN_WINDOW_TITLE);
     if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) } {
         if !hwnd.0.is_null() {
             unsafe {
@@ -173,13 +176,71 @@ fn hicon_from_raw(raw: isize) -> HICON {
     HICON(raw as *mut core::ffi::c_void)
 }
 
+fn destroy_hicons(icons: &[HICON]) {
+    for &icon in icons {
+        if !icon.is_invalid() {
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
+}
+
+struct TraySnapshot {
+    current_status: AtomicU8,
+    paused_all: AtomicBool,
+}
+
+impl TraySnapshot {
+    fn new(total: SyncTotalStatus, paused: bool) -> Self {
+        Self {
+            current_status: AtomicU8::new(total as i32 as u8),
+            paused_all: AtomicBool::new(paused),
+        }
+    }
+
+    fn store(&self, total: SyncTotalStatus, paused: bool) {
+        self.current_status
+            .store(total as i32 as u8, Ordering::Release);
+        self.paused_all.store(paused, Ordering::Release);
+    }
+
+    fn sync_status(&self) -> SyncTotalStatus {
+        let raw = self.current_status.load(Ordering::Acquire) as i32;
+        SyncTotalStatus::try_from(raw).unwrap_or(SyncTotalStatus::NoTask)
+    }
+
+    fn paused_all(&self) -> bool {
+        self.paused_all.load(Ordering::Acquire)
+    }
+}
+
+async fn fetch_tray_snapshot(engine: &SyncEngine) -> (SyncTotalStatus, bool) {
+    let summary = engine.get_global_status().await;
+    let total = SyncTotalStatus::from_global_status(&summary);
+    let paused = summary.task_count > 0 && summary.paused_count == summary.task_count;
+    (total, paused)
+}
+
+struct RegisteredClassGuard {
+    class_name: Vec<u16>,
+    hinstance: HINSTANCE,
+}
+
+impl Drop for RegisteredClassGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnregisterClassW(PCWSTR(self.class_name.as_ptr()), self.hinstance);
+        }
+    }
+}
+
 struct TrayContext {
     engine: Arc<SyncEngine>,
     runtime: tokio::runtime::Handle,
     dashboard_url: String,
     shutdown_notify: Arc<Notify>,
-    current_status: AtomicU8,
-    paused_all: AtomicBool,
+    snapshot: Arc<TraySnapshot>,
     syncing_active: AtomicBool,
     anim_frame: AtomicU8,
     last_click_x: AtomicI32,
@@ -195,9 +256,9 @@ impl TrayContext {
     fn now_ms(&self) -> u64 {
         self.started_at.elapsed().as_millis() as u64 + 1
     }
+
     fn sync_status(&self) -> SyncTotalStatus {
-        let raw = self.current_status.load(Ordering::Acquire) as i32;
-        SyncTotalStatus::try_from(raw).unwrap_or(SyncTotalStatus::NoTask)
+        self.snapshot.sync_status()
     }
 
     fn current_icon(&self) -> HICON {
@@ -222,33 +283,17 @@ impl TrayContext {
         for slot in self.icons.iter().chain(self.anim_icons.iter()) {
             let raw = slot.swap(0, Ordering::AcqRel);
             if raw != 0 {
-                let icon = hicon_from_raw(raw);
-                if !icon.is_invalid() {
-                    unsafe {
-                        let _ = DestroyIcon(icon);
-                    }
-                }
+                destroy_hicons(&[hicon_from_raw(raw)]);
             }
         }
     }
 
     fn tooltip_text(&self) -> String {
-        format!("FnSync ARM64 — {}", status_label(self.sync_status()))
-    }
-
-    fn refresh_snapshot(&self) {
-        let (total, paused) = self.runtime.block_on(async {
-            let summary = self.engine.get_global_status().await;
-            let total = SyncTotalStatus::from_global_status(&summary);
-            let paused = summary.task_count > 0 && summary.paused_count == summary.task_count;
-            (total, paused)
-        });
-        self.current_status.store(total as i32 as u8, Ordering::Release);
-        self.paused_all.store(paused, Ordering::Release);
+        format!("{TRAY_WINDOW_TITLE} — {}", status_label(self.sync_status()))
     }
 
     fn toggle_pause_all(&self) {
-        let should_resume = self.paused_all.load(Ordering::Acquire);
+        let should_resume = self.snapshot.paused_all();
         let engine = Arc::clone(&self.engine);
         self.runtime.spawn(async move {
             if let Ok(tasks) = engine.store().get_all_tasks() {
@@ -308,6 +353,25 @@ fn enable_per_monitor_v2_dpi_awareness() {
     let _ = unsafe { set_dpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
+fn load_badge_icons() -> Result<[HICON; 4], String> {
+    let mut created = Vec::with_capacity(4);
+    let res = (|| {
+        let ok_icon = match load_provider_icon() {
+            Some(icon) => icon,
+            None => create_badge_icon(TrayBadge::Ok)?,
+        };
+        created.push(ok_icon);
+        for badge in [TrayBadge::Syncing, TrayBadge::Paused, TrayBadge::Error] {
+            created.push(create_badge_icon(badge)?);
+        }
+        Ok([created[0], created[1], created[2], created[3]])
+    })();
+    if res.is_err() {
+        destroy_hicons(&created);
+    }
+    res
+}
+
 /// Runs the Win32 tray message loop on the calling thread until Exit or `shutdown_notify`.
 pub fn run_tray_loop(
     engine: Arc<SyncEngine>,
@@ -316,26 +380,11 @@ pub fn run_tray_loop(
     shutdown_notify: Arc<Notify>,
 ) -> Result<(), String> {
     enable_per_monitor_v2_dpi_awareness();
-    let ok_icon = match load_provider_icon() {
-        Some(icon) => icon,
-        None => create_badge_icon(TrayBadge::Ok)?,
-    };
-    let icons = [
-        ok_icon,
-        create_badge_icon(TrayBadge::Syncing)?,
-        create_badge_icon(TrayBadge::Paused)?,
-        create_badge_icon(TrayBadge::Error)?,
-    ];
+    let icons = load_badge_icons()?;
     let anim_icons = match load_sync_anim_frames() {
         Ok(frames) => frames,
         Err(e) => {
-            for icon in icons {
-                if !icon.is_invalid() {
-                    unsafe {
-                        let _ = DestroyIcon(icon);
-                    }
-                }
-            }
+            destroy_hicons(&icons);
             return Err(e);
         }
     };
@@ -344,13 +393,15 @@ pub fn run_tray_loop(
         RegisterWindowMessageW(PCWSTR(to_wide_null("TaskbarCreated").as_ptr()))
     };
 
+    let (init_total, init_paused) = runtime.block_on(fetch_tray_snapshot(&engine));
+    let snapshot = Arc::new(TraySnapshot::new(init_total, init_paused));
+
     let ctx = Box::new(TrayContext {
         engine: Arc::clone(&engine),
         runtime: runtime.clone(),
         dashboard_url,
         shutdown_notify: Arc::clone(&shutdown_notify),
-        current_status: AtomicU8::new(SyncTotalStatus::NoTask as u8),
-        paused_all: AtomicBool::new(false),
+        snapshot: Arc::clone(&snapshot),
         syncing_active: AtomicBool::new(false),
         anim_frame: AtomicU8::new(0),
         last_click_x: AtomicI32::new(0),
@@ -361,16 +412,16 @@ pub fn run_tray_loop(
         icons: icons.map(|ic| AtomicIsize::new(ic.0 as isize)),
         anim_icons: anim_icons.map(|ic| AtomicIsize::new(ic.0 as isize)),
     });
-    ctx.refresh_snapshot();
 
-    let hinstance = unsafe { GetModuleHandleW(None) }
+    let hmodule = unsafe { GetModuleHandleW(None) }
         .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
-    let class_name = to_wide_null("FnSyncArm64TrayWindow");
+    let hinstance: HINSTANCE = hmodule.into();
+    let class_name = to_wide_null(TRAY_WINDOW_CLASS);
 
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(tray_wnd_proc),
-        hInstance: hinstance.into(),
+        hInstance: hinstance,
         lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()
     };
@@ -378,9 +429,13 @@ pub fn run_tray_loop(
     if atom == 0 {
         return Err("RegisterClassExW failed".to_string());
     }
+    let class_guard = RegisteredClassGuard {
+        class_name: class_name.clone(),
+        hinstance,
+    };
 
     let ctx_ptr = Box::into_raw(ctx);
-    let title_w = to_wide_null("FnSync ARM64");
+    let title_w = to_wide_null(TRAY_WINDOW_TITLE);
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -420,20 +475,29 @@ pub fn run_tray_loop(
                     break;
                 }
                 ev = rx.recv() => {
-                    match ev {
-                        Ok(fnsync_core::EngineEvent::GlobalStatusUpdated { .. })
-                        | Ok(fnsync_core::EngineEvent::TaskStatusChanged { .. })
+                    let updated = match ev {
+                        Ok(fnsync_core::EngineEvent::GlobalStatusUpdated { total_status, summary }) => {
+                            let paused = summary.task_count > 0 && summary.paused_count == summary.task_count;
+                            snapshot.store(total_status, paused);
+                            true
+                        }
+                        Ok(fnsync_core::EngineEvent::TaskStatusChanged { .. })
                         | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let raw = bridge_hwnd.load(Ordering::Acquire);
-                            if raw != 0 {
-                                let h = HWND(raw as *mut core::ffi::c_void);
-                                unsafe {
-                                    let _ = PostMessageW(h, WM_APP_UPDATE_STATUS, WPARAM(0), LPARAM(0));
-                                }
+                            let (total, paused) = fetch_tray_snapshot(&engine).await;
+                            snapshot.store(total, paused);
+                            true
+                        }
+                        Ok(_) => false,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    if updated {
+                        let raw = bridge_hwnd.load(Ordering::Acquire);
+                        if raw != 0 {
+                            let h = HWND(raw as *mut core::ffi::c_void);
+                            unsafe {
+                                let _ = PostMessageW(h, WM_APP_UPDATE_STATUS, WPARAM(0), LPARAM(0));
                             }
                         }
-                        Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             }
@@ -441,7 +505,7 @@ pub fn run_tray_loop(
     });
 
     let mut msg = MSG::default();
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -452,9 +516,14 @@ pub fn run_tray_loop(
     updater_task.abort();
     shutdown_notify.notify_waiters();
 
+    if unsafe { IsWindow(hwnd) }.as_bool() {
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
     unsafe {
         drop(Box::from_raw(ctx_ptr));
     }
+    drop(class_guard);
     Ok(())
 }
 
@@ -464,15 +533,18 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        tray_wnd_proc_inner(hwnd, msg, wparam, lparam)
-    })) {
-        Ok(res) => res,
-        Err(_) => {
-            tracing::error!(msg, "panic inside tray_wnd_proc safely contained");
-            LRESULT(0)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tray_wnd_proc_inner(hwnd, msg, wparam, lparam)
+        })) {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::error!(msg, "panic inside tray_wnd_proc safely contained");
+                LRESULT(0)
+            }
         }
-    }
+    }))
+    .unwrap_or(LRESULT(0))
 }
 
 unsafe fn tray_wnd_proc_inner(
@@ -508,6 +580,11 @@ unsafe fn tray_wnd_proc_inner(
         return LRESULT(0);
     }
 
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
     let Some(ctx) = get_ctx(hwnd) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
@@ -524,7 +601,6 @@ unsafe fn tray_wnd_proc_inner(
 
     match msg {
         WM_APP_UPDATE_STATUS => {
-            ctx.refresh_snapshot();
             let should_animate = is_syncing_status(ctx.sync_status());
             let was_active = ctx.syncing_active.swap(should_animate, Ordering::AcqRel);
             let icon = match (was_active, should_animate) {
@@ -635,6 +711,7 @@ unsafe fn tray_wnd_proc_inner(
             ctx.syncing_active.store(false, Ordering::Release);
             let _ = shell_notify_delete(hwnd);
             ctx.destroy_all_icons();
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -662,7 +739,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
     let open_gui_text = to_wide_null("打开主界面");
     let open_dashboard_text = to_wide_null("打开 Web 控制台");
     let rescan_text = to_wide_null("立即同步");
-    let toggle_text = to_wide_null(if ctx.paused_all.load(Ordering::Acquire) {
+    let toggle_text = to_wide_null(if ctx.snapshot.paused_all() {
         "恢复全部同步"
     } else {
         "暂停全部同步"
@@ -793,25 +870,13 @@ fn load_sync_anim_frames() -> Result<[HICON; TRAY_ANIM_FRAME_COUNT], String> {
             loaded.push(icon);
         } else {
             // Fall back as a complete 4-frame set so animation remains visually consistent.
-            for icon in loaded {
-                if !icon.is_invalid() {
-                    unsafe {
-                        let _ = DestroyIcon(icon);
-                    }
-                }
-            }
+            destroy_hicons(&loaded);
             let mut frames = [HICON::default(); TRAY_ANIM_FRAME_COUNT];
             for (f_idx, slot) in frames.iter_mut().enumerate() {
                 match create_sync_anim_frame(f_idx) {
                     Ok(icon) => *slot = icon,
                     Err(e) => {
-                        for prev in &frames[..f_idx] {
-                            if !prev.is_invalid() {
-                                unsafe {
-                                    let _ = DestroyIcon(*prev);
-                                }
-                            }
-                        }
+                        destroy_hicons(&frames[..f_idx]);
                         return Err(e);
                     }
                 }

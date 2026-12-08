@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::core::{implement, IUnknown, Interface, GUID, HRESULT, PCSTR, PCWSTR, PSTR, PWSTR};
 use windows::Win32::Foundation::{
     BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOINTERFACE,
-    E_POINTER, HINSTANCE, HMODULE, S_FALSE, S_OK, TRUE,
+    E_POINTER, FALSE, HINSTANCE, HMODULE, S_FALSE, S_OK, TRUE,
 };
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
 use windows::Win32::System::Com::{
@@ -19,7 +19,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 use windows::Win32::System::Ole::{ReleaseStgMedium, CF_HDROP};
 use windows::Win32::System::Registry::HKEY;
-use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     DragQueryFileW, FOLDERID_LocalAppData, IContextMenu, IContextMenu_Impl, IShellExtInit,
@@ -68,7 +68,22 @@ pub const MENU_COMMANDS: [MenuCommandMeta; 4] = [
 
 static DLL_REF_COUNT: AtomicU32 = AtomicU32::new(0);
 static DLL_HMODULE: AtomicIsize = AtomicIsize::new(0);
-static MENU_ICON_HBITMAP: OnceLock<isize> = OnceLock::new();
+static MENU_ICON_HBITMAP: OnceLock<AtomicIsize> = OnceLock::new();
+
+fn decrement_dll_ref() {
+    let _ = DLL_REF_COUNT.try_update(Ordering::Release, Ordering::Relaxed, |c| {
+        Some(c.saturating_sub(1))
+    });
+}
+
+fn catch_com_result<T>(f: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err(E_FAIL.into()))
+}
+
+fn catch_com_hresult(f: impl FnOnce() -> HRESULT) -> HRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(E_FAIL)
+}
 
 struct DllRef;
 
@@ -81,7 +96,7 @@ impl DllRef {
 
 impl Drop for DllRef {
     fn drop(&mut self) {
-        DLL_REF_COUNT.fetch_sub(1, Ordering::Relaxed);
+        decrement_dll_ref();
     }
 }
 
@@ -127,44 +142,47 @@ fn resolve_icon_path() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn load_16x16_menu_bitmap() -> Option<HBITMAP> {
-    let handle_val = *MENU_ICON_HBITMAP.get_or_init(|| {
-        let Some(path) = resolve_icon_path() else {
-            return 0;
-        };
-        let wide = to_wide(&path.to_string_lossy());
-        let Ok(handle) = (unsafe {
-            LoadImageW(
-                None,
-                PCWSTR(wide.as_ptr()),
-                IMAGE_ICON,
-                16,
-                16,
-                LR_LOADFROMFILE | LR_DEFAULTSIZE,
-            )
-        }) else {
-            return 0;
-        };
-        let hicon = HICON(handle.0);
-        let mut icon_info = ICONINFO::default();
-        let got_info = unsafe { GetIconInfo(hicon, &mut icon_info) }.is_ok();
+fn init_16x16_menu_bitmap() -> isize {
+    let Some(path) = resolve_icon_path() else {
+        return 0;
+    };
+    let wide = to_wide(&path.to_string_lossy());
+    let Ok(handle) = (unsafe {
+        LoadImageW(
+            None,
+            PCWSTR(wide.as_ptr()),
+            IMAGE_ICON,
+            16,
+            16,
+            LR_LOADFROMFILE | LR_DEFAULTSIZE,
+        )
+    }) else {
+        return 0;
+    };
+    let hicon = HICON(handle.0);
+    let mut icon_info = ICONINFO::default();
+    let got_info = unsafe { GetIconInfo(hicon, &mut icon_info) }.is_ok();
+    unsafe {
+        let _ = DestroyIcon(hicon);
+    }
+    if !got_info {
+        return 0;
+    }
+    if !icon_info.hbmMask.is_invalid() {
         unsafe {
-            let _ = DestroyIcon(hicon);
+            let _ = DeleteObject(icon_info.hbmMask);
         }
-        if !got_info {
-            return 0;
-        }
-        if !icon_info.hbmMask.is_invalid() {
-            unsafe {
-                let _ = DeleteObject(icon_info.hbmMask);
-            }
-        }
-        if icon_info.hbmColor.is_invalid() {
-            0
-        } else {
-            icon_info.hbmColor.0 as isize
-        }
-    });
+    }
+    if icon_info.hbmColor.is_invalid() {
+        0
+    } else {
+        icon_info.hbmColor.0 as isize
+    }
+}
+
+fn load_16x16_menu_bitmap() -> Option<HBITMAP> {
+    let slot = MENU_ICON_HBITMAP.get_or_init(|| AtomicIsize::new(init_16x16_menu_bitmap()));
+    let handle_val = slot.load(Ordering::Acquire);
 
     if handle_val == 0 {
         None
@@ -236,19 +254,24 @@ fn extract_files_from_data_object(pdtobj: &IDataObject) -> Vec<String> {
         return Vec::new();
     };
     let mut paths = Vec::new();
-    let hdrop = unsafe { HDROP(medium.u.hGlobal.0) };
-    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
-    for idx in 0..count {
-        let len = unsafe { DragQueryFileW(hdrop, idx, None) };
-        if len == 0 {
-            continue;
-        }
-        let mut buf = vec![0u16; len as usize + 1];
-        let copied = unsafe { DragQueryFileW(hdrop, idx, Some(&mut buf)) };
-        if copied > 0 {
-            let s = String::from_utf16_lossy(&buf[..copied as usize]);
-            if !s.is_empty() {
-                paths.push(s);
+    if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+        let hglobal = unsafe { medium.u.hGlobal };
+        if !hglobal.is_invalid() && !hglobal.0.is_null() {
+            let hdrop = HDROP(hglobal.0);
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+            for idx in 0..count {
+                let len = unsafe { DragQueryFileW(hdrop, idx, None) };
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                let copied = unsafe { DragQueryFileW(hdrop, idx, Some(&mut buf)) };
+                if copied > 0 {
+                    let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                    if !s.is_empty() {
+                        paths.push(s);
+                    }
+                }
             }
         }
     }
@@ -312,26 +335,28 @@ impl IShellExtInit_Impl for TraditionalContextMenu_Impl {
         pdtobj: Option<&IDataObject>,
         _hkeyprogid: HKEY,
     ) -> windows::core::Result<()> {
-        let mut files = match pdtobj {
-            Some(obj) => extract_files_from_data_object(obj),
-            None => Vec::new(),
-        };
-        if files.is_empty() && !pidlfolder.is_null() {
-            let mut buf = [0u16; 260];
-            if unsafe { SHGetPathFromIDListW(pidlfolder, &mut buf) }.as_bool() {
-                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                let path = String::from_utf16_lossy(&buf[..end]);
-                if !path.is_empty() {
-                    files.push(path);
+        catch_com_result(|| {
+            let mut files = match pdtobj {
+                Some(obj) => extract_files_from_data_object(obj),
+                None => Vec::new(),
+            };
+            if files.is_empty() && !pidlfolder.is_null() {
+                let mut buf = [0u16; 260];
+                if unsafe { SHGetPathFromIDListW(pidlfolder, &mut buf) }.as_bool() {
+                    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    let path = String::from_utf16_lossy(&buf[..end]);
+                    if !path.is_empty() {
+                        files.push(path);
+                    }
                 }
             }
-        }
 
-        if let Ok(mut guard) = self.state.lock() {
-            guard.files = files;
-            guard.enabled_indices.clear();
-        }
-        Ok(())
+            if let Ok(mut guard) = self.state.lock() {
+                guard.files = files;
+                guard.enabled_indices.clear();
+            }
+            Ok(())
+        })
     }
 }
 
@@ -344,139 +369,155 @@ impl IContextMenu_Impl for TraditionalContextMenu_Impl {
         idcmdlast: u32,
         uflags: u32,
     ) -> windows::core::Result<()> {
-        if (uflags & CMF_DEFAULTONLY) != 0 {
-            return Ok(());
-        }
-
-        let files = match self.state.lock() {
-            Ok(mut guard) => {
-                guard.enabled_indices.clear();
-                guard.files.clone()
+        catch_com_result(|| {
+            if (uflags & CMF_DEFAULTONLY) != 0 {
+                return Ok(());
             }
-            Err(_) => return Ok(()),
-        };
 
-        if files.is_empty() {
-            return Ok(());
-        }
+            let files = match self.state.lock() {
+                Ok(mut guard) => {
+                    guard.enabled_indices.clear();
+                    guard.files.clone()
+                }
+                Err(_) => return Ok(()),
+            };
 
-        let Some(states) = ipc::query_menu_states_cached(&files) else {
-            return Ok(());
-        };
-
-        let indices = enabled_command_indices(&states);
-        if indices.is_empty() {
-            return Ok(());
-        }
-
-        let Ok(h_sub_menu) = (unsafe { CreatePopupMenu() }) else {
-            return Err(E_FAIL.into());
-        };
-        let icon_bmp = load_16x16_menu_bitmap();
-
-        let mut added = 0u32;
-        let mut inserted_indices = Vec::new();
-        for &cmd_idx in &indices {
-            let cmd_id = idcmdfirst.saturating_add(added);
-            if cmd_id > idcmdlast {
-                break;
+            if files.is_empty() {
+                return Ok(());
             }
-            let wide_label = to_wide(MENU_COMMANDS[cmd_idx].label);
-            let ok = unsafe {
-                AppendMenuW(
-                    h_sub_menu,
-                    MF_STRING,
-                    cmd_id as usize,
-                    PCWSTR(wide_label.as_ptr()),
+
+            let Some(states) = ipc::query_menu_states_cached(&files) else {
+                return Ok(());
+            };
+
+            let indices = enabled_command_indices(&states);
+            if indices.is_empty() {
+                return Ok(());
+            }
+
+            let Ok(h_sub_menu) = (unsafe { CreatePopupMenu() }) else {
+                return Err(E_FAIL.into());
+            };
+            let icon_bmp = load_16x16_menu_bitmap();
+
+            let mut added = 0u32;
+            let mut inserted_indices = Vec::new();
+            for &cmd_idx in &indices {
+                let cmd_id = idcmdfirst.saturating_add(added);
+                if cmd_id > idcmdlast {
+                    break;
+                }
+                let wide_label = to_wide(MENU_COMMANDS[cmd_idx].label);
+                let ok = unsafe {
+                    AppendMenuW(
+                        h_sub_menu,
+                        MF_STRING,
+                        cmd_id as usize,
+                        PCWSTR(wide_label.as_ptr()),
+                    )
+                };
+                if ok.is_ok() {
+                    if let Some(bmp) = icon_bmp {
+                        unsafe {
+                            let _ = SetMenuItemBitmaps(h_sub_menu, cmd_id, MF_BYCOMMAND, bmp, bmp);
+                        }
+                    }
+                    inserted_indices.push(cmd_idx);
+                    added += 1;
+                }
+            }
+
+            if added == 0 {
+                let _ =
+                    unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_sub_menu) };
+                return Ok(());
+            }
+
+            let wide_root = to_wide("飞牛同步");
+            let insert_res = unsafe {
+                InsertMenuW(
+                    hmenu,
+                    indexmenu,
+                    MF_BYPOSITION | MF_POPUP,
+                    h_sub_menu.0 as usize,
+                    PCWSTR(wide_root.as_ptr()),
                 )
             };
-            if ok.is_ok() {
-                if let Some(bmp) = icon_bmp {
-                    unsafe {
-                        let _ = SetMenuItemBitmaps(h_sub_menu, cmd_id, MF_BYCOMMAND, bmp, bmp);
-                    }
+            if insert_res.is_err() {
+                let _ =
+                    unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_sub_menu) };
+                return Err(E_FAIL.into());
+            }
+
+            if let Some(bmp) = icon_bmp {
+                unsafe {
+                    let _ = SetMenuItemBitmaps(hmenu, indexmenu, MF_BYPOSITION, bmp, bmp);
                 }
-                inserted_indices.push(cmd_idx);
-                added += 1;
             }
-        }
 
-        if added == 0 {
-            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_sub_menu) };
-            return Ok(());
-        }
-
-        let wide_root = to_wide("飞牛同步");
-        let insert_res = unsafe {
-            InsertMenuW(
-                hmenu,
-                indexmenu,
-                MF_BYPOSITION | MF_POPUP,
-                h_sub_menu.0 as usize,
-                PCWSTR(wide_root.as_ptr()),
-            )
-        };
-        if insert_res.is_err() {
-            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_sub_menu) };
-            return Err(E_FAIL.into());
-        }
-
-        if let Some(bmp) = icon_bmp {
-            unsafe {
-                let _ = SetMenuItemBitmaps(hmenu, indexmenu, MF_BYPOSITION, bmp, bmp);
+            if let Ok(mut guard) = self.state.lock() {
+                guard.enabled_indices = inserted_indices;
             }
-        }
 
-        if let Ok(mut guard) = self.state.lock() {
-            guard.enabled_indices = inserted_indices;
-        }
-
-        // MAKE_HRESULT(SEVERITY_SUCCESS, 0, added): windows-implement converts Err(e) -> e.code()
-        Err(windows::core::Error::from_hresult(HRESULT(added as i32)))
+            // MAKE_HRESULT(SEVERITY_SUCCESS, 0, added): windows-implement converts Err(e) -> e.code()
+            Err(windows::core::Error::from_hresult(HRESULT(added as i32)))
+        })
     }
 
     fn InvokeCommand(&self, pici: *const CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
-        if pici.is_null() {
-            return Err(E_INVALIDARG.into());
-        }
-        let info = unsafe { &*pici };
-        let (files, enabled) = match self.state.lock() {
-            Ok(guard) => (guard.files.clone(), guard.enabled_indices.clone()),
-            Err(_) => return Err(E_FAIL.into()),
-        };
-
-        let verb_raw = info.lpVerb.0 as usize;
-        let command_verb: Option<String> = if (verb_raw >> 16) == 0 {
-            let offset = verb_raw & 0xffff;
-            enabled
-                .get(offset)
-                .map(|&idx| MENU_COMMANDS[idx].verb.to_string())
-        } else {
-            let is_unicode_ex = info.cbSize as usize >= std::mem::size_of::<CMINVOKECOMMANDINFOEX>()
-                && (info.fMask & SEE_MASK_UNICODE) != 0;
-            let parsed = if is_unicode_ex {
-                let ex = unsafe { &*(pici as *const CMINVOKECOMMANDINFOEX) };
-                if ex.lpVerbW.is_null() {
-                    None
-                } else {
-                    unsafe { ex.lpVerbW.to_string().ok() }
-                }
-            } else {
-                unsafe { CStr::from_ptr(info.lpVerb.0 as *const i8) }
-                    .to_str()
-                    .ok()
-                    .map(str::to_string)
+        catch_com_result(|| {
+            if pici.is_null() {
+                return Err(E_INVALIDARG.into());
+            }
+            let info = unsafe { &*pici };
+            if (info.cbSize as usize) < std::mem::size_of::<CMINVOKECOMMANDINFO>() {
+                return Err(E_INVALIDARG.into());
+            }
+            let (files, enabled) = match self.state.lock() {
+                Ok(guard) => (guard.files.clone(), guard.enabled_indices.clone()),
+                Err(_) => return Err(E_FAIL.into()),
             };
-            parsed.filter(|v| is_valid_verb(v))
-        };
 
-        let Some(verb) = command_verb else {
-            return Err(E_INVALIDARG.into());
-        };
-        if !files.is_empty() {
-            let _ = ipc::invoke_command(&verb, &files);
-        }
-        Ok(())
+            let verb_raw = info.lpVerb.0 as usize;
+            let command_verb: Option<String> = if (verb_raw >> 16) == 0 {
+                let offset = verb_raw & 0xffff;
+                enabled
+                    .get(offset)
+                    .map(|&idx| MENU_COMMANDS[idx].verb.to_string())
+            } else {
+                let is_unicode_ex = info.cbSize as usize
+                    >= std::mem::size_of::<CMINVOKECOMMANDINFOEX>()
+                    && (info.fMask & SEE_MASK_UNICODE) != 0;
+                let parsed = if is_unicode_ex {
+                    let ex = unsafe { &*(pici as *const CMINVOKECOMMANDINFOEX) };
+                    let verb_w_raw = ex.lpVerbW.0 as usize;
+                    if ex.lpVerbW.is_null() {
+                        None
+                    } else if (verb_w_raw >> 16) == 0 {
+                        let offset = verb_w_raw & 0xffff;
+                        enabled
+                            .get(offset)
+                            .map(|&idx| MENU_COMMANDS[idx].verb.to_string())
+                    } else {
+                        unsafe { ex.lpVerbW.to_string().ok() }
+                    }
+                } else {
+                    unsafe { CStr::from_ptr(info.lpVerb.0 as *const i8) }
+                        .to_str()
+                        .ok()
+                        .map(str::to_string)
+                };
+                parsed.filter(|v| is_valid_verb(v))
+            };
+
+            let Some(verb) = command_verb else {
+                return Err(E_INVALIDARG.into());
+            };
+            if !files.is_empty() {
+                let _ = ipc::invoke_command(&verb, &files);
+            }
+            Ok(())
+        })
     }
 
     fn GetCommandString(
@@ -487,22 +528,29 @@ impl IContextMenu_Impl for TraditionalContextMenu_Impl {
         pszname: PSTR,
         cchmax: u32,
     ) -> windows::core::Result<()> {
-        let cmd_idx = {
-            let guard = self.state.lock().map_err(|_| windows::core::Error::from(E_FAIL))?;
-            guard.enabled_indices.get(idcmd).copied()
-        };
-        let Some(idx) = cmd_idx else {
-            return Err(E_INVALIDARG.into());
-        };
-        let meta = &MENU_COMMANDS[idx];
-        match utype {
-            GCS_VERBA => copy_ansi_truncated(pszname, cchmax, meta.verb),
-            GCS_HELPTEXTA => copy_ansi_truncated(pszname, cchmax, meta.help),
-            GCS_VERBW => copy_wide_truncated(PWSTR(pszname.0 as *mut u16), cchmax, meta.verb),
-            GCS_HELPTEXTW => copy_wide_truncated(PWSTR(pszname.0 as *mut u16), cchmax, meta.help),
-            GCS_VALIDATEA | GCS_VALIDATEW => Ok(()),
-            _ => Err(E_INVALIDARG.into()),
-        }
+        catch_com_result(|| {
+            let cmd_idx = {
+                let guard = self
+                    .state
+                    .lock()
+                    .map_err(|_| windows::core::Error::from(E_FAIL))?;
+                guard.enabled_indices.get(idcmd).copied()
+            };
+            let Some(idx) = cmd_idx else {
+                return Err(E_INVALIDARG.into());
+            };
+            let meta = &MENU_COMMANDS[idx];
+            match utype {
+                GCS_VERBA => copy_ansi_truncated(pszname, cchmax, meta.verb),
+                GCS_HELPTEXTA => copy_ansi_truncated(pszname, cchmax, meta.help),
+                GCS_VERBW => copy_wide_truncated(PWSTR(pszname.0 as *mut u16), cchmax, meta.verb),
+                GCS_HELPTEXTW => {
+                    copy_wide_truncated(PWSTR(pszname.0 as *mut u16), cchmax, meta.help)
+                }
+                GCS_VALIDATEA | GCS_VALIDATEW => Ok(()),
+                _ => Err(E_INVALIDARG.into()),
+            }
+        })
     }
 }
 
@@ -524,30 +572,34 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         riid: *const GUID,
         ppvobject: *mut *mut c_void,
     ) -> windows::core::Result<()> {
-        if ppvobject.is_null() {
-            return Err(E_POINTER.into());
-        }
-        unsafe {
-            *ppvobject = std::ptr::null_mut();
-        }
-        if punkouter.is_some() {
-            return Err(CLASS_E_NOAGGREGATION.into());
-        }
-        if riid.is_null() {
-            return Err(E_POINTER.into());
-        }
-        let iid = unsafe { *riid };
-        let menu: IShellExtInit = TraditionalContextMenu::new().into();
-        unsafe { menu.query(&iid, ppvobject).ok() }
+        catch_com_result(|| {
+            if ppvobject.is_null() {
+                return Err(E_POINTER.into());
+            }
+            unsafe {
+                *ppvobject = std::ptr::null_mut();
+            }
+            if punkouter.is_some() {
+                return Err(CLASS_E_NOAGGREGATION.into());
+            }
+            if riid.is_null() {
+                return Err(E_POINTER.into());
+            }
+            let iid = unsafe { *riid };
+            let menu: IShellExtInit = TraditionalContextMenu::new().into();
+            unsafe { menu.query(&iid, ppvobject).ok() }
+        })
     }
 
     fn LockServer(&self, flock: BOOL) -> windows::core::Result<()> {
-        if flock.as_bool() {
-            DLL_REF_COUNT.fetch_add(1, Ordering::Relaxed);
-        } else {
-            DLL_REF_COUNT.fetch_sub(1, Ordering::Relaxed);
-        }
-        Ok(())
+        catch_com_result(|| {
+            if flock.as_bool() {
+                DLL_REF_COUNT.fetch_add(1, Ordering::Relaxed);
+            } else {
+                decrement_dll_ref();
+            }
+            Ok(())
+        })
     }
 }
 
@@ -559,14 +611,24 @@ impl IClassFactory_Impl for ClassFactory_Impl {
 pub unsafe extern "system" fn DllMain(
     hinst_dll: HINSTANCE,
     fdw_reason: u32,
-    _lpv_reserved: *mut c_void,
+    lpv_reserved: *mut c_void,
 ) -> BOOL {
-    if fdw_reason == DLL_PROCESS_ATTACH {
-        DLL_HMODULE.store(hinst_dll.0 as isize, Ordering::Relaxed);
-        let _ = DisableThreadLibraryCalls(HMODULE(hinst_dll.0));
-    }
-    let _ = PCSTR::null();
-    TRUE
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if fdw_reason == DLL_PROCESS_ATTACH {
+            DLL_HMODULE.store(hinst_dll.0 as isize, Ordering::Relaxed);
+            let _ = DisableThreadLibraryCalls(HMODULE(hinst_dll.0));
+        } else if fdw_reason == DLL_PROCESS_DETACH && lpv_reserved.is_null() {
+            if let Some(slot) = MENU_ICON_HBITMAP.get() {
+                let handle_val = slot.swap(0, Ordering::AcqRel);
+                if handle_val != 0 {
+                    let _ = DeleteObject(HBITMAP(handle_val as *mut c_void));
+                }
+            }
+        }
+        let _ = PCSTR::null();
+        TRUE
+    }))
+    .unwrap_or(FALSE)
 }
 
 /// Reports whether the COM server can be unloaded (`S_OK` when refcount is zero).
@@ -575,11 +637,14 @@ pub unsafe extern "system" fn DllMain(
 /// Safe to call from COM runtime threads.
 #[no_mangle]
 pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if DLL_REF_COUNT.load(Ordering::Relaxed) == 0 {
-        S_OK
-    } else {
-        S_FALSE
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if DLL_REF_COUNT.load(Ordering::Acquire) == 0 {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    }))
+    .unwrap_or(S_FALSE)
 }
 
 /// Returns an `IClassFactory` for `{3f8a7b2c-9d4e-5f6a-b1c2-d3e4f5a6b7d0}`.
@@ -592,23 +657,25 @@ pub unsafe extern "system" fn DllGetClassObject(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    *ppv = std::ptr::null_mut();
-    if rclsid.is_null() || riid.is_null() {
-        return E_INVALIDARG;
-    }
-    if *rclsid != CLSID_TRIM_MENU_EXT {
-        return CLASS_E_CLASSNOTAVAILABLE;
-    }
+    catch_com_hresult(|| {
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        *ppv = std::ptr::null_mut();
+        if rclsid.is_null() || riid.is_null() {
+            return E_INVALIDARG;
+        }
+        if *rclsid != CLSID_TRIM_MENU_EXT {
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
 
-    let factory: IClassFactory = ClassFactory::new().into();
-    let hr = factory.query(riid, ppv);
-    if hr.is_err() && (*ppv).is_null() && hr == E_NOINTERFACE {
-        return E_NOINTERFACE;
-    }
-    hr
+        let factory: IClassFactory = ClassFactory::new().into();
+        let hr = factory.query(riid, ppv);
+        if hr.is_err() && (*ppv).is_null() && hr == E_NOINTERFACE {
+            return E_NOINTERFACE;
+        }
+        hr
+    })
 }
 
 /// Registers the classic context menu COM server and shell handlers under HKLM (if elevated) or HKCU.
@@ -617,7 +684,7 @@ pub unsafe extern "system" fn DllGetClassObject(
 /// Standard `regsvr32` COM self-registration entry point.
 #[no_mangle]
 pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
-    reg::register_server(current_hmodule())
+    catch_com_hresult(|| reg::register_server(current_hmodule()))
 }
 
 /// Unregisters the classic context menu COM server from HKCU (and HKLM if elevated).
@@ -626,7 +693,7 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
 /// Standard `regsvr32 /u` COM self-unregistration entry point.
 #[no_mangle]
 pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
-    reg::unregister_server()
+    catch_com_hresult(reg::unregister_server)
 }
 
 #[cfg(test)]
@@ -713,6 +780,26 @@ mod tests {
             assert!(ctx
                 .QueryContextMenu(HMENU::default(), 0, 1, 100, CMF_DEFAULTONLY)
                 .is_ok());
+            // Truncated cbSize must fail cleanly with E_INVALIDARG.
+            let bad_ci = CMINVOKECOMMANDINFO {
+                cbSize: 4,
+                ..Default::default()
+            };
+            assert_eq!(ctx.InvokeCommand(&bad_ci).unwrap_err().code(), E_INVALIDARG);
+            // IS_INTRESOURCE lpVerbW with SEE_MASK_UNICODE must not dereference as a pointer.
+            let ex_ci = CMINVOKECOMMANDINFOEX {
+                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                fMask: SEE_MASK_UNICODE,
+                lpVerb: PCSTR(std::ptr::without_provenance::<u8>(0x0001_0000)),
+                lpVerbW: PCWSTR(std::ptr::dangling::<u16>()),
+                ..Default::default()
+            };
+            assert_eq!(
+                ctx.InvokeCommand((&ex_ci as *const CMINVOKECOMMANDINFOEX).cast())
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
             assert_eq!(DllCanUnloadNow(), S_FALSE);
         }
         assert_eq!(DLL_REF_COUNT.load(Ordering::Relaxed), base_refs);

@@ -121,6 +121,8 @@
     downloadonly: "仅下载：仅将 NAS 文件夹的更改同步到电脑；电脑端的更改不会上传到 NAS。"
   };
 
+  const MAX_FILTER_SIZE_BYTES = 100 * 1024 * 1024 * 1024;
+
   const DEFAULT_FILTER_RULE = () => ({
     ignore_dotfiles: true,
     enable_ignore_ext: true,
@@ -144,13 +146,25 @@
     barLogs: [],
     barActionBusy: false,
     barLogReloadTimer: null,
+    barLogsInFlight: false,
+    barLogsPending: false,
+    barDataReloadTimer: null,
+    barDataInFlight: false,
+    barDataPending: false,
+    barRenderTimer: null,
+    lastBarRenderAt: 0,
     barTickTimer: null,
     settings: null,
     systemInfo: null,
     logs: { total: 0, list: [], page: 1, pageSize: 50, taskId: "", status: "", actionCode: "", keyword: "" },
+    logsReqSeq: 0,
+    logsReloadTimer: null,
+    logsInFlightCount: 0,
+    logsPending: false,
     openMenuTaskId: null,
     eventSource: null,
     fallbackTimer: null,
+    fallbackInFlight: false,
     sseReconnectTimer: null,
     refreshTimer: null,
     wizard: null,
@@ -223,6 +237,11 @@
     if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
     if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
     return `${Math.floor(diffSec / 86400)} 天前`;
+  }
+
+  function avatarInitial(username) {
+    const first = Array.from(String(username || "N"))[0];
+    return (first || "N").toUpperCase();
   }
 
   function fileIconForName(name, isDir) {
@@ -475,7 +494,7 @@
 
       es.addEventListener("task_status", () => {
         if (state.mode === "bar") {
-          loadBarData();
+          scheduleBarDataReload(400);
         } else {
           scheduleTasksRefresh();
         }
@@ -500,7 +519,7 @@
         state.status = nextStatus;
         syncTransferFallbackPolling();
         if (state.mode === "bar") {
-          renderBarView();
+          scheduleBarRender(250);
         } else {
           updateHeaderSpeed();
           if (state.route === "log") renderLogsActiveTransfers();
@@ -512,7 +531,7 @@
         if (state.mode === "bar") {
           scheduleBarLogsReload();
         } else if (state.route === "log") {
-          loadLogs();
+          scheduleLogsReload(350);
         }
       });
 
@@ -557,6 +576,8 @@
 
     if (isSyncing && !state.fallbackTimer) {
       state.fallbackTimer = setInterval(async () => {
+        if (state.fallbackInFlight) return;
+        state.fallbackInFlight = true;
         try {
           const [snap, tasks] = await Promise.all([api("/api/status"), api("/api/tasks")]);
           state.status = snap;
@@ -570,7 +591,10 @@
             if (state.route === "log") renderLogsActiveTransfers();
           }
           syncTransferFallbackPolling();
-        } catch (_) {}
+        } catch (_) {
+        } finally {
+          state.fallbackInFlight = false;
+        }
       }, 2000);
     } else if (!isSyncing && state.fallbackTimer) {
       clearInterval(state.fallbackTimer);
@@ -618,7 +642,22 @@
     }
   }
 
+  function scheduleLogsReload(delay = 350) {
+    clearTimeout(state.logsReloadTimer);
+    state.logsReloadTimer = setTimeout(() => {
+      if (state.logsInFlightCount > 0) {
+        state.logsPending = true;
+        return;
+      }
+      loadLogs();
+    }, delay);
+  }
+
   async function loadLogs() {
+    const reqSeq = (state.logsReqSeq || 0) + 1;
+    state.logsReqSeq = reqSeq;
+    state.logsInFlightCount += 1;
+
     const q = new URLSearchParams();
     q.set("page", String(state.logs.page));
     q.set("page_size", String(state.logs.pageSize));
@@ -629,12 +668,20 @@
 
     try {
       const resp = await api(`/api/logs?${q.toString()}`);
+      if (reqSeq !== state.logsReqSeq) return;
       state.logs.total = Number(resp?.total || 0);
       state.logs.list = Array.isArray(resp?.list) ? resp.list : [];
     } catch (err) {
+      if (reqSeq !== state.logsReqSeq) return;
       showToast(err.message, "err");
+    } finally {
+      state.logsInFlightCount = Math.max(0, state.logsInFlightCount - 1);
+      if (state.logsInFlightCount === 0 && state.logsPending) {
+        state.logsPending = false;
+        scheduleLogsReload(100);
+      }
     }
-    if (state.route === "log") renderLogsView();
+    if (reqSeq === state.logsReqSeq && state.route === "log") renderLogsView();
   }
 
   async function loadSettingsAndSystemInfo() {
@@ -1293,7 +1340,7 @@
                     (acc) => `
                 <div class="account-card">
                   <div class="account-info">
-                    <div class="account-avatar">${escapeHtml((acc.username || "N")[0].toUpperCase())}</div>
+                    <div class="account-avatar">${escapeHtml(avatarInitial(acc.username))}</div>
                     <div style="min-width:0;">
                       <div style="font-weight:600;color:var(--text-0);">${escapeHtml(acc.nas_name || acc.address)} <span class="nas-meta">(${escapeHtml(acc.username)})</span></div>
                       <div class="nas-meta">${escapeHtml(getAddrTypeLabel(acc.conn_type, acc.address))} · ${escapeHtml(acc.address)}</div>
@@ -1480,11 +1527,20 @@
     `;
     document.getElementById("btnCloseConfirm").onclick = closeModal;
     document.getElementById("btnCancelConfirm").onclick = closeModal;
-    document.getElementById("btnOkConfirm").onclick = async () => {
+    const okBtn = document.getElementById("btnOkConfirm");
+    let confirming = false;
+    okBtn.onclick = async () => {
+      if (confirming) return;
+      confirming = true;
+      okBtn.disabled = true;
       try {
         await onConfirm();
         closeModal();
       } catch (err) {
+        confirming = false;
+        if (okBtn.isConnected) {
+          okBtn.disabled = false;
+        }
         showToast(err.message, "err");
       }
     };
@@ -1757,13 +1813,21 @@
       state.oauthUnsub();
       state.oauthUnsub = null;
     }
-    state.oauthUnsub = await tauriListen("oauth-result", async (event) => {
+    const unsub = await tauriListen("oauth-result", async (event) => {
       const payload = event?.payload;
       if (!payload || payload.code !== 0 || !payload.data) {
         return;
       }
       await persistOauthPayload(payload.data);
     });
+    if (!state.loginModal) {
+      unsub();
+      return;
+    }
+    if (state.oauthUnsub) {
+      state.oauthUnsub();
+    }
+    state.oauthUnsub = unsub;
 
     try {
       await tauriInvoke("open_oauth_window", { url: raw });
@@ -1979,7 +2043,7 @@
               (acc) => `
             <div class="device-item ${w.nas_acc_id === acc.id ? "selected" : ""}" data-pick-acc="${acc.id}">
               <div class="account-info">
-                <div class="account-avatar">${escapeHtml((acc.username || "N")[0].toUpperCase())}</div>
+                <div class="account-avatar">${escapeHtml(avatarInitial(acc.username))}</div>
                 <div>
                   <div style="font-weight:600;">${escapeHtml(acc.nas_name || acc.address)} <span class="nas-meta">(${escapeHtml(acc.username)})</span></div>
                   <div class="nas-meta">${escapeHtml(getAddrTypeLabel(acc.conn_type, acc.address))} · ${escapeHtml(acc.address)}</div>
@@ -2536,6 +2600,23 @@
     document.getElementById("frUpperUnit").onchange = syncUpper;
   }
 
+  function validateFilterRule(rule) {
+    if (rule.enable_size_lower && rule.size_lower_bound >= MAX_FILTER_SIZE_BYTES) {
+      return "最小文件大小过滤阈值必须小于 100 GB";
+    }
+    if (rule.enable_size_upper && rule.size_upper_bound >= MAX_FILTER_SIZE_BYTES) {
+      return "最大文件大小过滤阈值必须小于 100 GB";
+    }
+    if (
+      rule.enable_size_lower &&
+      rule.enable_size_upper &&
+      rule.size_lower_bound > rule.size_upper_bound
+    ) {
+      return "最小文件大小不能大于最大文件大小";
+    }
+    return null;
+  }
+
   function renderFilterSubModal() {
     const w = state.wizard;
     const root = document.getElementById("modalRoot");
@@ -2562,8 +2643,9 @@
       renderWizardModal();
     };
     document.getElementById("btnDoneFrSub").onclick = () => {
-      if (w.filter_rule.enable_size_lower && w.filter_rule.enable_size_upper && w.filter_rule.size_lower_bound > w.filter_rule.size_upper_bound) {
-        showToast("最小文件大小不能大于最大文件大小", "err");
+      const errMsg = validateFilterRule(w.filter_rule);
+      if (errMsg) {
+        showToast(errMsg, "err");
         return;
       }
       w.subModal = null;
@@ -2615,18 +2697,26 @@
     if (state.editModal) renderEditTaskModal();
   }
 
-  function renderTreeChildren(parentRel, depth) {
+  function renderTreeChildren(parentRel, depth = 0, visited = new Set([parentRel])) {
+    if (depth >= 32) return "";
     const em = state.editModal;
+    if (!em) return "";
     const list = em.treeNodes.get(parentRel) || [];
     if (!list.length) {
       return depth === 1 ? `<div class="nas-meta" style="padding:12px 24px;">该目录下暂无子文件夹</div>` : "";
     }
     return list
       .map((node) => {
-        const rel = node.relative_path;
+        const rel = String(node.relative_path || "");
         const excluded = em.excludedSet.has(rel);
         const expanded = em.expandedSet.has(rel);
         const loadedChildren = em.treeNodes.has(rel);
+        let childrenHtml = "";
+        if (expanded && loadedChildren && rel !== "" && !visited.has(rel) && depth + 1 < 32) {
+          const nextVisited = new Set(visited);
+          nextVisited.add(rel);
+          childrenHtml = renderTreeChildren(rel, depth + 1, nextVisited);
+        }
         return `
           <div class="tree-row" style="padding-left:${depth * 20}px;">
             <button class="tree-toggle" data-tree-expand="${escapeHtml(rel)}" type="button" title="展开子文件夹">
@@ -2638,7 +2728,7 @@
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(node.name)}</span>
             </label>
           </div>
-          ${expanded && loadedChildren ? renderTreeChildren(rel, depth + 1) : ""}
+          ${childrenHtml}
         `;
       })
       .join("");
@@ -2800,12 +2890,9 @@
       renderEditTaskModal();
       return;
     }
-    if (
-      em.filter_rule.enable_size_lower &&
-      em.filter_rule.enable_size_upper &&
-      em.filter_rule.size_lower_bound > em.filter_rule.size_upper_bound
-    ) {
-      em.error = "最小文件大小不能大于最大文件大小";
+    const filterErr = validateFilterRule(em.filter_rule);
+    if (filterErr) {
+      em.error = filterErr;
       renderEditTaskModal();
       return;
     }
@@ -2824,12 +2911,6 @@
           excluded_folders: excluded
         }
       });
-      if (em.tab === "folders") {
-        await api(`/api/tasks/${em.task.id}/folders`, {
-          method: "PUT",
-          body: { excluded_folders: excluded }
-        });
-      }
       showToast("任务设置已保存", "ok");
       closeModal();
       await loadTasksAndAccounts();
@@ -2847,15 +2928,56 @@
   function scheduleBarLogsReload(delay = 220) {
     clearTimeout(state.barLogReloadTimer);
     state.barLogReloadTimer = setTimeout(async () => {
+      if (state.barLogsInFlight) {
+        state.barLogsPending = true;
+        return;
+      }
+      state.barLogsInFlight = true;
       try {
         const resp = await api("/api/logs?page=1&page_size=50");
         state.barLogs = Array.isArray(resp?.list) ? resp.list : [];
         if (state.mode === "bar") renderBarView();
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        state.barLogsInFlight = false;
+        if (state.barLogsPending) {
+          state.barLogsPending = false;
+          scheduleBarLogsReload(100);
+        }
+      }
     }, delay);
   }
 
+  function scheduleBarDataReload(delay = 400) {
+    clearTimeout(state.barDataReloadTimer);
+    state.barDataReloadTimer = setTimeout(() => {
+      if (state.barDataInFlight) {
+        state.barDataPending = true;
+        return;
+      }
+      loadBarData();
+    }, delay);
+  }
+
+  function scheduleBarRender(intervalMs = 250) {
+    const now = Date.now();
+    const elapsed = now - (state.lastBarRenderAt || 0);
+    if (elapsed >= intervalMs && !state.barRenderTimer) {
+      state.lastBarRenderAt = now;
+      renderBarView();
+      return;
+    }
+    if (!state.barRenderTimer) {
+      const wait = Math.max(16, intervalMs - elapsed);
+      state.barRenderTimer = setTimeout(() => {
+        state.barRenderTimer = null;
+        if (state.mode === "bar") renderBarView();
+      }, wait);
+    }
+  }
+
   async function loadBarData() {
+    state.barDataInFlight = true;
     try {
       const [snap, logsResp, tasksResp] = await Promise.all([
         api("/api/status"),
@@ -2869,7 +2991,14 @@
         state.tasks = tasksResp;
       }
       syncTransferFallbackPolling();
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      state.barDataInFlight = false;
+      if (state.barDataPending) {
+        state.barDataPending = false;
+        scheduleBarDataReload(100);
+      }
+    }
     if (state.mode === "bar") renderBarView();
   }
 
@@ -2961,6 +3090,9 @@
   function renderBarView() {
     const host = document.getElementById("barShell");
     if (!host) return;
+    state.lastBarRenderAt = Date.now();
+    const prevBody = host.querySelector(".bar-body");
+    const prevScrollTop = prevBody ? prevBody.scrollTop : 0;
 
     const snap = state.status || {};
     const vis = barStatusVisual(snap);
@@ -2995,7 +3127,17 @@
     const recentHtml = state.barLogs
       .map((row) => {
         const isErr = Number(row.status) === 0 || Number(row.action_code) === 5;
-        const actLabel = isErr ? "失败" : BAR_ACTION_LABEL[row.action_code] || "已完成";
+        let actLabel;
+        if (isErr) {
+          const codeDesc = ERROR_CODE_TEXT[row.failed_code];
+          const textDesc = row.failed_text ? String(row.failed_text).trim() : "";
+          const reason = textDesc
+            ? (codeDesc ? `${codeDesc} (${textDesc})` : textDesc)
+            : (codeDesc || "同步异常");
+          actLabel = `失败: ${reason}`;
+        } else {
+          actLabel = BAR_ACTION_LABEL[row.action_code] || "已完成";
+        }
         const relTime = formatRelativeTime(row.created_at);
         const rowPath = resolveLocalPath(row);
         return `
@@ -3004,7 +3146,7 @@
             <div class="bar-item-main">
               <button class="bar-item-name" data-bar-path="${escapeHtml(rowPath)}" title="${escapeHtml(rowPath || row.path)}" type="button">${escapeHtml(middleEllipsis(row.name, 25))}</button>
               <div class="bar-item-sub">
-                <span class="bar-item-action ${isErr ? "err" : ""}">${escapeHtml(actLabel)}</span>
+                <span class="bar-item-action ${isErr ? "err" : ""}" title="${escapeHtml(actLabel)}">${escapeHtml(actLabel)}</span>
               </div>
             </div>
             <div class="bar-item-time" title="${escapeHtml(fmtTime(row.created_at))}">${escapeHtml(relTime)}</div>
@@ -3064,6 +3206,11 @@
         <button id="btnBarQuit" class="bar-footer-link danger" type="button">退出</button>
       </footer>
     `;
+
+    const nextBody = host.querySelector(".bar-body");
+    if (nextBody && prevScrollTop > 0) {
+      nextBody.scrollTop = prevScrollTop;
+    }
 
     const quickBtn = document.getElementById("btnBarQuick");
     if (quickBtn && vis.quickAction) {

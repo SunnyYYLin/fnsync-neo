@@ -36,6 +36,7 @@ use crate::traits::CfMenuDelegate;
 const PIPE_BUFFER_SIZE: u32 = 4096;
 const PIPE_MAX_INSTANCES: u32 = 255;
 const DEFAULT_LISTEN_BACKLOG: usize = 8;
+const MAX_ACTIVE_CLIENT_THREADS: usize = 64;
 
 /// Configuration for [`PipeServer`].
 #[derive(Clone, Debug)]
@@ -214,16 +215,19 @@ impl ListenSlot {
             }
             Err(err) => {
                 let last = unsafe { GetLastError() };
-                if last == ERROR_IO_PENDING {
+                if last == ERROR_IO_PENDING || err.code() == ERROR_IO_PENDING.to_hresult() {
                     self.pending = true;
                     Ok(())
-                } else if last == ERROR_PIPE_CONNECTED {
+                } else if last == ERROR_PIPE_CONNECTED
+                    || err.code() == ERROR_PIPE_CONNECTED.to_hresult()
+                {
                     self.pending = false;
                     unsafe {
                         let _ = SetEvent(self.event.raw());
                     }
                     Ok(())
                 } else {
+                    self.pending = false;
                     Err(CfError::from_windows_error("ConnectNamedPipe", err))
                 }
             }
@@ -233,9 +237,10 @@ impl ListenSlot {
     fn take_connected_and_rearm(&mut self, config: &PipeServerConfig) -> CfResult<Win32Handle> {
         if self.pending {
             let mut dummy = 0u32;
-            unsafe { GetOverlappedResult(self.pipe.raw(), &*self.overlapped, &mut dummy, true) }
-                .map_err(|e| CfError::from_windows_error("GetOverlappedResult(Connect)", e))?;
+            let res =
+                unsafe { GetOverlappedResult(self.pipe.raw(), &*self.overlapped, &mut dummy, true) };
             self.pending = false;
+            res.map_err(|e| CfError::from_windows_error("GetOverlappedResult(Connect)", e))?;
         }
         let replacement = create_overlapped_pipe_instance(config)?;
         let connected = std::mem::replace(&mut self.pipe, replacement);
@@ -243,11 +248,34 @@ impl ListenSlot {
         Ok(connected)
     }
 
-    fn cancel_pending(&self) {
+    fn cancel_and_wait(&mut self) {
         if self.pending {
             unsafe {
                 let _ = CancelIoEx(self.pipe.raw(), Some(&*self.overlapped));
+                let mut dummy = 0u32;
+                // Wait for overlapped I/O cancellation/completion (ignoring ERROR_OPERATION_ABORTED)
+                // before `Box<OVERLAPPED>` can be dropped.
+                let _ = GetOverlappedResult(self.pipe.raw(), &*self.overlapped, &mut dummy, true);
             }
+            self.pending = false;
+        }
+    }
+}
+
+impl Drop for ListenSlot {
+    fn drop(&mut self) {
+        self.cancel_and_wait();
+    }
+}
+
+fn reap_finished_threads(handles: &mut Vec<JoinHandle<()>>) {
+    let mut idx = 0;
+    while idx < handles.len() {
+        if handles[idx].is_finished() {
+            let h = handles.swap_remove(idx);
+            let _ = h.join();
+        } else {
+            idx += 1;
         }
     }
 }
@@ -259,7 +287,11 @@ fn run_accept_loop(
     shutdown: Arc<AtomicBool>,
     shutdown_event: Arc<Win32Handle>,
 ) {
+    let mut client_threads: Vec<JoinHandle<()>> = Vec::new();
+
     while !shutdown.load(Ordering::Acquire) {
+        reap_finished_threads(&mut client_threads);
+
         let mut wait_handles = Vec::with_capacity(slots.len() + 1);
         wait_handles.push(shutdown_event.raw());
         for slot in &slots {
@@ -282,24 +314,49 @@ fn run_accept_loop(
 
         match slots[slot_idx].take_connected_and_rearm(&config) {
             Ok(client_pipe) => {
+                reap_finished_threads(&mut client_threads);
+                while client_threads.len() >= MAX_ACTIVE_CLIENT_THREADS
+                    && !shutdown.load(Ordering::Acquire)
+                {
+                    thread::sleep(Duration::from_millis(5));
+                    reap_finished_threads(&mut client_threads);
+                }
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 let client_delegate = Arc::clone(&delegate);
-                let _ = thread::Builder::new()
+                if let Ok(handle) = thread::Builder::new()
                     .name("fnsync-pipe-client".to_string())
                     .spawn(move || {
                         handle_client(client_pipe, &*client_delegate);
-                    });
+                    })
+                {
+                    client_threads.push(handle);
+                }
             }
             Err(_) => {
-                // If re-arming failed, try replacing slot cleanly; exit only if shutdown set.
+                unsafe {
+                    let _ = ResetEvent(slots[slot_idx].event.raw());
+                }
+                slots[slot_idx].cancel_and_wait();
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 if let Ok(fresh) = ListenSlot::new(&config) {
                     slots[slot_idx] = fresh;
                 }
+                thread::sleep(Duration::from_millis(20));
             }
         }
     }
 
-    for slot in &slots {
-        slot.cancel_pending();
+    for slot in &mut slots {
+        slot.cancel_and_wait();
+    }
+    drop(slots);
+
+    for handle in client_threads {
+        let _ = handle.join();
     }
 }
 
@@ -360,30 +417,28 @@ fn read_pipe_message_overlapped(handle: HANDLE) -> CfResult<Vec<u8>> {
             hEvent: ev.raw(),
             ..Default::default()
         };
-        let mut bytes_read = 0u32;
-        let res = unsafe { ReadFile(handle, Some(&mut chunk), Some(&mut bytes_read), Some(&mut ov)) };
+        let res = unsafe { ReadFile(handle, Some(&mut chunk), None, Some(&mut ov)) };
         let final_res = match res {
             Ok(()) => {
-                let mut transferred = bytes_read;
-                if transferred == 0 {
-                    let _ = unsafe { GetOverlappedResult(handle, &ov, &mut transferred, true) };
+                let mut transferred = 0u32;
+                match unsafe { GetOverlappedResult(handle, &ov, &mut transferred, true) } {
+                    Ok(()) => Ok(transferred),
+                    Err(e) => Err((e, transferred)),
                 }
-                Ok(transferred)
             }
             Err(err) => {
-                let last = unsafe { GetLastError() };
-                if last == ERROR_IO_PENDING {
+                if err.code() == ERROR_IO_PENDING.to_hresult() {
                     let mut transferred = 0u32;
                     match unsafe { GetOverlappedResult(handle, &ov, &mut transferred, true) } {
                         Ok(()) => Ok(transferred),
                         Err(e) => Err((e, transferred)),
                     }
                 } else {
-                    let transferred = if bytes_read > 0 {
-                        bytes_read
-                    } else {
-                        ov.InternalHigh as u32
-                    };
+                    let mut transferred = 0u32;
+                    let _ = unsafe { GetOverlappedResult(handle, &ov, &mut transferred, false) };
+                    if transferred == 0 {
+                        transferred = ov.InternalHigh as u32;
+                    }
                     Err((err, transferred))
                 }
             }
@@ -401,8 +456,7 @@ fn read_pipe_message_overlapped(handle: HANDLE) -> CfResult<Vec<u8>> {
                 break;
             }
             Err((err, n)) => {
-                let last = unsafe { GetLastError() };
-                if last == ERROR_MORE_DATA || err.code() == ERROR_MORE_DATA.to_hresult() {
+                if err.code() == ERROR_MORE_DATA.to_hresult() {
                     if accumulated.len() + n as usize > PIPE_MAX_MESSAGE_BYTES {
                         return Err(CfError::MessageTooLarge {
                             size: accumulated.len() + n as usize,
@@ -429,22 +483,22 @@ fn write_pipe_message_overlapped(handle: HANDLE, bytes: &[u8]) -> CfResult<()> {
         hEvent: ev.raw(),
         ..Default::default()
     };
-    let mut written = 0u32;
-    let res = unsafe { WriteFile(handle, Some(bytes), Some(&mut written), Some(&mut ov)) };
-    let total_written = match res {
-        Ok(()) => written,
+    let res = unsafe { WriteFile(handle, Some(bytes), None, Some(&mut ov)) };
+    let mut total_written = 0u32;
+    match res {
+        Ok(()) => {
+            unsafe { GetOverlappedResult(handle, &ov, &mut total_written, true) }
+                .map_err(|e| CfError::from_windows_error("GetOverlappedResult(Write)", e))?;
+        }
         Err(err) => {
-            let last = unsafe { GetLastError() };
-            if last == ERROR_IO_PENDING {
-                let mut transferred = 0u32;
-                unsafe { GetOverlappedResult(handle, &ov, &mut transferred, true) }
+            if err.code() == ERROR_IO_PENDING.to_hresult() {
+                unsafe { GetOverlappedResult(handle, &ov, &mut total_written, true) }
                     .map_err(|e| CfError::from_windows_error("GetOverlappedResult(Write)", e))?;
-                transferred
             } else {
                 return Err(CfError::from_windows_error("WriteFile(pipe)", err));
             }
         }
-    };
+    }
     if total_written as usize != bytes.len() {
         return Err(CfError::InvalidArgument(format!(
             "short pipe write: {total_written}/{} bytes",

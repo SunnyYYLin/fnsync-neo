@@ -7,17 +7,75 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 
 use fnsync_app::app::AppInstance;
-use fnsync_app::config::{CliArgs, RuntimeConfig};
+use fnsync_app::config::{CliArgs, RuntimeConfig, DEFAULT_PRODUCTION_PORT};
 use fnsync_app::logging::init_logging;
-use fnsync_app::tray::run_tray_loop;
+use fnsync_app::tray::{open_gui_or_dashboard, run_tray_loop};
 use fnsync_app::web::open_url_in_browser;
-use windows::Win32::Foundation::HANDLE;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
+use windows::Win32::System::Threading::CreateMutexW;
+
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn normalize_data_dir_key(data_dir: &Path) -> String {
+    let resolved = std::fs::canonicalize(data_dir).unwrap_or_else(|_| {
+        if data_dir.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(data_dir))
+                .unwrap_or_else(|_| data_dir.to_path_buf())
+        } else {
+            data_dir.to_path_buf()
+        }
+    });
+    let raw = resolved.to_string_lossy().replace('/', "\\");
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn acquire_data_dir_mutex(data_dir: &Path) -> Result<Option<SingleInstanceGuard>, String> {
+    let key = normalize_data_dir_key(data_dir);
+    let mutex_name = format!("Local\\FnSyncApp_Instance_{:016x}", fnv1a_64(key.as_bytes()));
+    let wide: Vec<u16> = mutex_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
+        .map_err(|e| format!("CreateMutexW({mutex_name}) failed: {e}"))?;
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Ok(None);
+    }
+    Ok(Some(SingleInstanceGuard(handle)))
+}
 
 fn attach_parent_console_if_needed() {
     unsafe {
@@ -35,17 +93,46 @@ fn main() {
     let cli = match CliArgs::from_env() {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("error: {err}\n\n{}", CliArgs::usage());
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "error: {err}\n\n{}",
+                CliArgs::usage()
+            );
             std::process::exit(2);
         }
     };
 
     if cli.help {
-        println!("{}", CliArgs::usage());
+        let _ = writeln!(std::io::stdout().lock(), "{}", CliArgs::usage());
         return;
     }
 
     let config = RuntimeConfig::from_cli(cli);
+
+    let _instance_guard = if !config.isolated {
+        match acquire_data_dir_mutex(&config.data_dir) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                if !config.no_tray {
+                    let port = if config.port != 0 {
+                        config.port
+                    } else {
+                        DEFAULT_PRODUCTION_PORT
+                    };
+                    let url = format!("http://127.0.0.1:{port}/");
+                    let _ = open_gui_or_dashboard(&url);
+                }
+                return;
+            }
+            Err(err) => {
+                let _ = writeln!(std::io::stderr().lock(), "warning: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     init_logging(Some(&config.log_path()));
 
     std::panic::set_hook(Box::new(|info| {
@@ -80,7 +167,10 @@ fn main() {
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("failed to build tokio runtime: {err}");
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "failed to build tokio runtime: {err}"
+            );
             std::process::exit(1);
         }
     };
@@ -89,7 +179,8 @@ fn main() {
     let app = match runtime.block_on(AppInstance::start(config.clone(), handle.clone())) {
         Ok(app) => app,
         Err(err) => {
-            eprintln!("failed to start fnsync-app: {err}");
+            tracing::error!("failed to start fnsync-app: {err}");
+            let _ = writeln!(std::io::stderr().lock(), "failed to start fnsync-app: {err}");
             std::process::exit(1);
         }
     };

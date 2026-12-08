@@ -2,7 +2,8 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use fnsync_proto::{PlaceholderIdentity, CF_CONNECT_FLAGS as PROTO_CF_CONNECT_FLAGS};
 use windows::Win32::Foundation::NTSTATUS;
@@ -31,12 +32,40 @@ const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001_u32 as i32;
 struct ConnectorState {
     cldapi: Arc<CldApi>,
     delegate: Arc<dyn CfSyncDelegate>,
+    inflight: AtomicUsize,
+    zero_cv_mu: Mutex<()>,
+    zero_cv: Condvar,
+}
+
+struct InflightGuard {
+    state: Arc<ConnectorState>,
+}
+
+impl InflightGuard {
+    fn enter(state: Arc<ConnectorState>) -> Self {
+        state.inflight.fetch_add(1, Ordering::AcqRel);
+        Self { state }
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.state.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = self
+                .state
+                .zero_cv_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.state.zero_cv.notify_all();
+        }
+    }
 }
 
 /// Active CFAPI connection holding the `CfConnectionKey` RAII guard and callback state.
 ///
-/// Dropping [`SyncRootConnector`] disconnects `CfDisconnectSyncRoot` first and only then drops
-/// the shared callback state, guaranteeing no callback executes against freed state.
+/// Dropping [`SyncRootConnector`] disconnects `CfDisconnectSyncRoot` first, waits for any
+/// in-flight callbacks to finish, and only then drops the shared callback state, guaranteeing no
+/// callback executes against freed state.
 pub struct SyncRootConnector {
     // Field order matters: `connection_key` drops BEFORE `raw_state` is reclaimed.
     connection_key: Option<CfConnectionKey>,
@@ -60,6 +89,9 @@ impl SyncRootConnector {
         let state = Arc::new(ConnectorState {
             cldapi: Arc::clone(&cldapi),
             delegate,
+            inflight: AtomicUsize::new(0),
+            zero_cv_mu: Mutex::new(()),
+            zero_cv: Condvar::new(),
         });
         let raw_state = Arc::into_raw(state);
 
@@ -100,8 +132,36 @@ impl SyncRootConnector {
 
     /// Explicitly disconnects the sync root and drops callback state.
     pub fn disconnect(mut self) -> CfResult<()> {
+        self.disconnect_and_cleanup()
+    }
+
+    fn disconnect_and_cleanup(&mut self) -> CfResult<()> {
         if let Some(key) = self.connection_key.take() {
-            key.disconnect()?;
+            if let Err(err) = key.disconnect() {
+                // `CfDisconnectSyncRoot` failed; CFAPI may still invoke callbacks with `raw_state`.
+                // Leak `raw_state` rather than risking a UAF.
+                self.raw_state = std::ptr::null();
+                return Err(err);
+            }
+        }
+        if !self.raw_state.is_null() {
+            let state_ref = unsafe { &*self.raw_state };
+            {
+                let mut guard = state_ref
+                    .zero_cv_mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while state_ref.inflight.load(Ordering::Acquire) > 0 {
+                    guard = state_ref
+                        .zero_cv
+                        .wait(guard)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            unsafe {
+                drop(Arc::from_raw(self.raw_state));
+            }
+            self.raw_state = std::ptr::null();
         }
         Ok(())
     }
@@ -109,14 +169,7 @@ impl SyncRootConnector {
 
 impl Drop for SyncRootConnector {
     fn drop(&mut self) {
-        // Disconnect before freeing `raw_state` so in-flight callbacks never see dangling memory.
-        drop(self.connection_key.take());
-        if !self.raw_state.is_null() {
-            unsafe {
-                drop(Arc::from_raw(self.raw_state));
-            }
-            self.raw_state = std::ptr::null();
-        }
+        let _ = self.disconnect_and_cleanup();
     }
 }
 
@@ -175,12 +228,13 @@ unsafe fn resolve_full_path_string(info: &CF_CALLBACK_INFO, path_str: &str) -> S
     }
 }
 
-unsafe fn state_from_info<'a>(info: &CF_CALLBACK_INFO) -> Option<&'a ConnectorState> {
+unsafe fn state_from_info(info: &CF_CALLBACK_INFO) -> Option<Arc<ConnectorState>> {
     let ptr = info.CallbackContext as *const ConnectorState;
     if ptr.is_null() {
         None
     } else {
-        Some(&*ptr)
+        Arc::increment_strong_count(ptr);
+        Some(Arc::from_raw(ptr))
     }
 }
 
@@ -197,6 +251,7 @@ unsafe extern "system" fn cb_fetch_data(
         let Some(state) = state_from_info(info) else {
             return;
         };
+        let _inflight = InflightGuard::enter(Arc::clone(&state));
 
         let raw_normalized = pcwstr_to_string(info.NormalizedPath);
         let normalized_path = resolve_full_path_string(info, &raw_normalized);
@@ -270,6 +325,7 @@ unsafe extern "system" fn cb_cancel_fetch_data(
         let Some(state) = state_from_info(info) else {
             return;
         };
+        let _inflight = InflightGuard::enter(Arc::clone(&state));
 
         let raw_normalized = pcwstr_to_string(info.NormalizedPath);
         let normalized_path = resolve_full_path_string(info, &raw_normalized);
@@ -301,6 +357,7 @@ unsafe extern "system" fn cb_rename_completion(
         let Some(state) = state_from_info(info) else {
             return;
         };
+        let _inflight = InflightGuard::enter(Arc::clone(&state));
 
         let raw_target = pcwstr_to_string(info.NormalizedPath);
         let target_path = resolve_full_path_string(info, &raw_target);
@@ -334,6 +391,7 @@ unsafe extern "system" fn cb_dehydrate(
         let Some(state) = state_from_info(info) else {
             return;
         };
+        let _inflight = InflightGuard::enter(Arc::clone(&state));
 
         let raw_normalized = pcwstr_to_string(info.NormalizedPath);
         let normalized_path = resolve_full_path_string(info, &raw_normalized);
@@ -370,7 +428,8 @@ unsafe extern "system" fn cb_dehydrate(
             RequestKey: info.RequestKey,
         };
         let mut op_params = CF_OPERATION_PARAMETERS {
-            ParamSize: std::mem::size_of::<CF_OPERATION_PARAMETERS>() as u32,
+            ParamSize: (std::mem::offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
+                + std::mem::size_of::<CF_OPERATION_PARAMETERS_0_1>()) as u32,
             Anonymous: CF_OPERATION_PARAMETERS_0 {
                 AckDehydrate: CF_OPERATION_PARAMETERS_0_1 {
                     Flags: CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE,
@@ -400,6 +459,7 @@ unsafe extern "system" fn cb_dehydrate_completion(
         let Some(state) = state_from_info(info) else {
             return;
         };
+        let _inflight = InflightGuard::enter(Arc::clone(&state));
 
         let raw_normalized = pcwstr_to_string(info.NormalizedPath);
         let normalized_path = resolve_full_path_string(info, &raw_normalized);

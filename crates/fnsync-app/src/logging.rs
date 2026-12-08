@@ -128,7 +128,7 @@ impl Subscriber for LightweightSubscriber {
         }
 
         if *event.metadata().level() <= Level::WARN {
-            eprintln!("{line}");
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
         }
     }
 

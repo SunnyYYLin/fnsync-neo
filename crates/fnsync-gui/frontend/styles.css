@@ -1802,6 +1802,13 @@ button, input, select, textarea {
   color: var(--success);
 }
 
+.bar-item-action {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .bar-item-action.err {
   color: var(--danger);
 }

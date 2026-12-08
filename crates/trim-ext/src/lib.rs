@@ -15,8 +15,8 @@ use windows::Storage::Provider::{
     StorageProviderItemProperty,
 };
 use windows::Win32::Foundation::{
-    BOOL, CLASS_E_CLASSNOTAVAILABLE, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HINSTANCE,
-    HMODULE, MAX_PATH, S_FALSE, S_OK, TRUE,
+    BOOL, CLASS_E_CLASSNOTAVAILABLE, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER,
+    FALSE, HINSTANCE, HMODULE, MAX_PATH, S_FALSE, S_OK, TRUE,
 };
 use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::System::Com::{
@@ -94,6 +94,21 @@ const TEST_MENU_PROFILE: MenuProfile = MenuProfile {
     root_title: "飞牛同步 (ARM64)",
 };
 
+fn decrement_dll_ref() {
+    let _ = DLL_REF_COUNT.try_update(Ordering::Release, Ordering::Relaxed, |c| {
+        Some(c.saturating_sub(1))
+    });
+}
+
+fn catch_com_result<T>(f: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err(E_FAIL.into()))
+}
+
+fn catch_com_hresult(f: impl FnOnce() -> HRESULT) -> HRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(E_FAIL)
+}
+
 struct DllRef;
 
 impl DllRef {
@@ -111,7 +126,7 @@ impl Clone for DllRef {
 
 impl Drop for DllRef {
     fn drop(&mut self) {
-        DLL_REF_COUNT.fetch_sub(1, Ordering::Relaxed);
+        decrement_dll_ref();
     }
 }
 
@@ -226,22 +241,22 @@ impl RootExplorerCommand {
 
 impl IExplorerCommand_Impl for RootExplorerCommand_Impl {
     fn GetTitle(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
-        alloc_co_wide(self.profile.root_title)
+        catch_com_result(|| alloc_co_wide(self.profile.root_title))
     }
 
     fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
-        match resolve_provider_icon_path() {
+        catch_com_result(|| match resolve_provider_icon_path() {
             Some(path) => alloc_co_wide(&path),
             None => Err(E_NOTIMPL.into()),
-        }
+        })
     }
 
     fn GetToolTip(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
-        alloc_co_wide("飞牛同步云文件操作")
+        catch_com_result(|| alloc_co_wide("飞牛同步云文件操作"))
     }
 
     fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
-        Ok(self.profile.canonical_clsid)
+        catch_com_result(|| Ok(self.profile.canonical_clsid))
     }
 
     fn GetState(
@@ -249,18 +264,21 @@ impl IExplorerCommand_Impl for RootExplorerCommand_Impl {
         psiitemarray: Option<&IShellItemArray>,
         _foktobeslow: BOOL,
     ) -> windows::core::Result<u32> {
-        let files = extract_paths(psiitemarray);
-        if files.is_empty() {
-            return Ok(ECS_HIDDEN.0 as u32);
-        }
-        let Some(states) = ipc::query_menu_states_cached_on(self.profile.pipe_name, &files) else {
-            return Ok(ECS_HIDDEN.0 as u32);
-        };
-        if states.any_enabled() {
-            Ok(ECS_ENABLED.0 as u32)
-        } else {
-            Ok(ECS_HIDDEN.0 as u32)
-        }
+        catch_com_result(|| {
+            let files = extract_paths(psiitemarray);
+            if files.is_empty() {
+                return Ok(ECS_HIDDEN.0 as u32);
+            }
+            let Some(states) = ipc::query_menu_states_cached_on(self.profile.pipe_name, &files)
+            else {
+                return Ok(ECS_HIDDEN.0 as u32);
+            };
+            if states.any_enabled() {
+                Ok(ECS_ENABLED.0 as u32)
+            } else {
+                Ok(ECS_HIDDEN.0 as u32)
+            }
+        })
     }
 
     fn Invoke(
@@ -268,15 +286,15 @@ impl IExplorerCommand_Impl for RootExplorerCommand_Impl {
         _psiitemarray: Option<&IShellItemArray>,
         _pbc: Option<&IBindCtx>,
     ) -> windows::core::Result<()> {
-        Ok(())
+        catch_com_result(|| Ok(()))
     }
 
     fn GetFlags(&self) -> windows::core::Result<u32> {
-        Ok(ECF_HASSUBCOMMANDS.0 as u32)
+        catch_com_result(|| Ok(ECF_HASSUBCOMMANDS.0 as u32))
     }
 
     fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
-        Ok(EnumExplorerCommand::new(0, self.profile).into())
+        catch_com_result(|| Ok(EnumExplorerCommand::new(0, self.profile).into()))
     }
 }
 
@@ -303,22 +321,22 @@ impl ChildExplorerCommand {
 
 impl IExplorerCommand_Impl for ChildExplorerCommand_Impl {
     fn GetTitle(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
-        alloc_co_wide(self.meta().title)
+        catch_com_result(|| alloc_co_wide(self.meta().title))
     }
 
     fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
-        match resolve_provider_icon_path() {
+        catch_com_result(|| match resolve_provider_icon_path() {
             Some(path) => alloc_co_wide(&path),
             None => Err(E_NOTIMPL.into()),
-        }
+        })
     }
 
     fn GetToolTip(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
-        alloc_co_wide(self.meta().tooltip)
+        catch_com_result(|| alloc_co_wide(self.meta().tooltip))
     }
 
     fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
-        Ok(self.meta().canonical_guid)
+        catch_com_result(|| Ok(self.meta().canonical_guid))
     }
 
     fn GetState(
@@ -326,18 +344,21 @@ impl IExplorerCommand_Impl for ChildExplorerCommand_Impl {
         psiitemarray: Option<&IShellItemArray>,
         _foktobeslow: BOOL,
     ) -> windows::core::Result<u32> {
-        let files = extract_paths(psiitemarray);
-        if files.is_empty() {
-            return Ok(ECS_HIDDEN.0 as u32);
-        }
-        let Some(states) = ipc::query_menu_states_cached_on(self.profile.pipe_name, &files) else {
-            return Ok(ECS_HIDDEN.0 as u32);
-        };
-        if child_state_enabled(self.index, &states) {
-            Ok(ECS_ENABLED.0 as u32)
-        } else {
-            Ok(ECS_HIDDEN.0 as u32)
-        }
+        catch_com_result(|| {
+            let files = extract_paths(psiitemarray);
+            if files.is_empty() {
+                return Ok(ECS_HIDDEN.0 as u32);
+            }
+            let Some(states) = ipc::query_menu_states_cached_on(self.profile.pipe_name, &files)
+            else {
+                return Ok(ECS_HIDDEN.0 as u32);
+            };
+            if child_state_enabled(self.index, &states) {
+                Ok(ECS_ENABLED.0 as u32)
+            } else {
+                Ok(ECS_HIDDEN.0 as u32)
+            }
+        })
     }
 
     fn Invoke(
@@ -345,19 +366,21 @@ impl IExplorerCommand_Impl for ChildExplorerCommand_Impl {
         psiitemarray: Option<&IShellItemArray>,
         _pbc: Option<&IBindCtx>,
     ) -> windows::core::Result<()> {
-        let files = extract_paths(psiitemarray);
-        if !files.is_empty() {
-            let _ = ipc::invoke_command_on(self.profile.pipe_name, self.meta().verb, &files);
-        }
-        Ok(())
+        catch_com_result(|| {
+            let files = extract_paths(psiitemarray);
+            if !files.is_empty() {
+                let _ = ipc::invoke_command_on(self.profile.pipe_name, self.meta().verb, &files);
+            }
+            Ok(())
+        })
     }
 
     fn GetFlags(&self) -> windows::core::Result<u32> {
-        Ok(ECF_DEFAULT.0 as u32)
+        catch_com_result(|| Ok(ECF_DEFAULT.0 as u32))
     }
 
     fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
-        Err(E_NOTIMPL.into())
+        catch_com_result(|| Err(E_NOTIMPL.into()))
     }
 }
 
@@ -385,61 +408,70 @@ impl IEnumExplorerCommand_Impl for EnumExplorerCommand_Impl {
         pui_command: *mut Option<IExplorerCommand>,
         pcelt_fetched: *mut u32,
     ) -> HRESULT {
-        if pui_command.is_null() {
-            return E_POINTER;
-        }
-        if celt > 1 && pcelt_fetched.is_null() {
-            return E_INVALIDARG;
-        }
+        catch_com_hresult(|| {
+            if pui_command.is_null() {
+                return E_POINTER;
+            }
+            if celt > 1 && pcelt_fetched.is_null() {
+                return E_INVALIDARG;
+            }
 
-        let mut fetched = 0u32;
-        if let Ok(mut pos) = self.cursor.lock() {
-            while fetched < celt && *pos < CHILD_COMMANDS.len() {
-                let cmd: IExplorerCommand = ChildExplorerCommand::new(*pos, self.profile).into();
-                unsafe {
-                    std::ptr::write(pui_command.add(fetched as usize), Some(cmd));
+            let mut fetched = 0u32;
+            if let Ok(mut pos) = self.cursor.lock() {
+                while fetched < celt && *pos < CHILD_COMMANDS.len() {
+                    let cmd: IExplorerCommand =
+                        ChildExplorerCommand::new(*pos, self.profile).into();
+                    unsafe {
+                        std::ptr::write(pui_command.add(fetched as usize), Some(cmd));
+                    }
+                    *pos += 1;
+                    fetched += 1;
                 }
-                *pos += 1;
-                fetched += 1;
             }
-        }
-        if !pcelt_fetched.is_null() {
-            unsafe {
-                *pcelt_fetched = fetched;
+            if !pcelt_fetched.is_null() {
+                unsafe {
+                    *pcelt_fetched = fetched;
+                }
             }
-        }
-        if fetched == celt {
-            S_OK
-        } else {
-            S_FALSE
-        }
+            if fetched == celt {
+                S_OK
+            } else {
+                S_FALSE
+            }
+        })
     }
 
     fn Skip(&self, celt: u32) -> windows::core::Result<()> {
-        if let Ok(mut pos) = self.cursor.lock() {
-            let remaining = CHILD_COMMANDS.len().saturating_sub(*pos);
-            let advance = (celt as usize).min(remaining);
-            *pos += advance;
-            if advance == celt as usize {
-                Ok(())
+        catch_com_result(|| {
+            if let Ok(mut pos) = self.cursor.lock() {
+                let remaining = CHILD_COMMANDS.len().saturating_sub(*pos);
+                let advance = (celt as usize).min(remaining);
+                *pos += advance;
+                if advance == celt as usize {
+                    Ok(())
+                } else {
+                    Err(S_FALSE.into())
+                }
             } else {
                 Err(S_FALSE.into())
             }
-        } else {
-            Err(S_FALSE.into())
-        }
+        })
     }
 
     fn Reset(&self) -> windows::core::Result<()> {
-        if let Ok(mut pos) = self.cursor.lock() {
-            *pos = 0;
-        }
-        Ok(())
+        catch_com_result(|| {
+            if let Ok(mut pos) = self.cursor.lock() {
+                *pos = 0;
+            }
+            Ok(())
+        })
     }
 
     fn Clone(&self) -> windows::core::Result<IEnumExplorerCommand> {
-        let pos = self.cursor.lock().map(|g| *g).unwrap_or(0);
-        Ok(EnumExplorerCommand::new(pos, self.profile).into())
+        catch_com_result(|| {
+            let pos = self.cursor.lock().map(|g| *g).unwrap_or(0);
+            Ok(EnumExplorerCommand::new(pos, self.profile).into())
+        })
     }
 }
 
@@ -499,8 +531,10 @@ impl IStorageProviderItemPropertySource_Impl for CloudFilesHandlers_Impl {
         &self,
         _itempath: &HSTRING,
     ) -> windows::core::Result<IIterable<StorageProviderItemProperty>> {
-        let _ = std::mem::size_of::<IInspectable>();
-        Ok(EmptyPropertyVec::new().into())
+        catch_com_result(|| {
+            let _ = std::mem::size_of::<IInspectable>();
+            Ok(EmptyPropertyVec::new().into())
+        })
     }
 }
 
@@ -509,7 +543,7 @@ impl IStorageProviderPropertyCapabilities_Impl for CloudFilesHandlers_Impl {
         &self,
         _propertycanonicalname: &HSTRING,
     ) -> windows::core::Result<bool> {
-        Ok(false)
+        catch_com_result(|| Ok(false))
     }
 }
 
@@ -520,17 +554,19 @@ impl IThumbnailProvider_Impl for CloudFilesHandlers_Impl {
         phbmp: *mut HBITMAP,
         pdwalpha: *mut WTS_ALPHATYPE,
     ) -> windows::core::Result<()> {
-        if !phbmp.is_null() {
-            unsafe {
-                *phbmp = HBITMAP::default();
+        catch_com_result(|| {
+            if !phbmp.is_null() {
+                unsafe {
+                    *phbmp = HBITMAP::default();
+                }
             }
-        }
-        if !pdwalpha.is_null() {
-            unsafe {
-                *pdwalpha = WTSAT_UNKNOWN;
+            if !pdwalpha.is_null() {
+                unsafe {
+                    *pdwalpha = WTSAT_UNKNOWN;
+                }
             }
-        }
-        Err(E_NOTIMPL.into())
+            Err(E_NOTIMPL.into())
+        })
     }
 }
 
@@ -541,15 +577,15 @@ impl IStorageProviderBanners_Impl for CloudFilesHandlers_Impl {
         _subscription_id: PCWSTR,
         _content_id: PCWSTR,
     ) -> HRESULT {
-        S_OK
+        catch_com_hresult(|| S_OK)
     }
 
     unsafe fn ClearBanner(&self, _provider_identity: PCWSTR, _subscription_id: PCWSTR) -> HRESULT {
-        S_OK
+        catch_com_hresult(|| S_OK)
     }
 
     unsafe fn ClearAllBanners(&self, _provider_identity: PCWSTR) -> HRESULT {
-        S_OK
+        catch_com_hresult(|| S_OK)
     }
 
     unsafe fn GetBanner(
@@ -558,26 +594,30 @@ impl IStorageProviderBanners_Impl for CloudFilesHandlers_Impl {
         _subscription_id: PCWSTR,
         content_id: *mut PWSTR,
     ) -> HRESULT {
-        if content_id.is_null() {
-            return E_POINTER;
-        }
-        match alloc_co_wide("") {
-            Ok(pwstr) => {
-                *content_id = pwstr;
-                S_OK
+        catch_com_hresult(|| {
+            if content_id.is_null() {
+                return E_POINTER;
             }
-            Err(e) => e.code(),
-        }
+            match alloc_co_wide("") {
+                Ok(pwstr) => {
+                    *content_id = pwstr;
+                    S_OK
+                }
+                Err(e) => e.code(),
+            }
+        })
     }
 }
 
 // Minimal empty IIterable<StorageProviderItemProperty> implementation so GetItemProperties returns count = 0 cleanly.
 #[implement(IIterable<StorageProviderItemProperty>)]
-struct EmptyPropertyVec;
+struct EmptyPropertyVec {
+    _ref: DllRef,
+}
 
 impl EmptyPropertyVec {
     fn new() -> Self {
-        Self
+        Self { _ref: DllRef::new() }
     }
 }
 
@@ -588,30 +628,38 @@ impl windows::Foundation::Collections::IIterable_Impl<StorageProviderItemPropert
         &self,
     ) -> windows::core::Result<windows::Foundation::Collections::IIterator<StorageProviderItemProperty>>
     {
-        Ok(EmptyPropertyIter.into())
+        catch_com_result(|| Ok(EmptyPropertyIter::new().into()))
     }
 }
 
 #[implement(windows::Foundation::Collections::IIterator<StorageProviderItemProperty>)]
-struct EmptyPropertyIter;
+struct EmptyPropertyIter {
+    _ref: DllRef,
+}
+
+impl EmptyPropertyIter {
+    fn new() -> Self {
+        Self { _ref: DllRef::new() }
+    }
+}
 
 impl windows::Foundation::Collections::IIterator_Impl<StorageProviderItemProperty>
     for EmptyPropertyIter_Impl
 {
     fn Current(&self) -> windows::core::Result<StorageProviderItemProperty> {
-        Err(windows::Win32::Foundation::E_BOUNDS.into())
+        catch_com_result(|| Err(windows::Win32::Foundation::E_BOUNDS.into()))
     }
 
     fn HasCurrent(&self) -> windows::core::Result<bool> {
-        Ok(false)
+        catch_com_result(|| Ok(false))
     }
 
     fn MoveNext(&self) -> windows::core::Result<bool> {
-        Ok(false)
+        catch_com_result(|| Ok(false))
     }
 
     fn GetMany(&self, _items: &mut [Option<StorageProviderItemProperty>]) -> windows::core::Result<u32> {
-        Ok(0)
+        catch_com_result(|| Ok(0))
     }
 }
 
@@ -643,38 +691,42 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         riid: *const GUID,
         ppvobject: *mut *mut c_void,
     ) -> windows::core::Result<()> {
-        if ppvobject.is_null() {
-            return Err(E_POINTER.into());
-        }
-        unsafe {
-            *ppvobject = std::ptr::null_mut();
-        }
-        if punkouter.is_some() {
-            return Err(windows::Win32::Foundation::CLASS_E_NOAGGREGATION.into());
-        }
-        if riid.is_null() {
-            return Err(E_POINTER.into());
-        }
-        let iid = unsafe { *riid };
-        match self.target {
-            FactoryTarget::ExplorerCommand(profile) => {
-                let obj: IExplorerCommand = RootExplorerCommand::new(profile).into();
-                unsafe { obj.query(&iid, ppvobject).ok() }
+        catch_com_result(|| {
+            if ppvobject.is_null() {
+                return Err(E_POINTER.into());
             }
-            FactoryTarget::CloudFilesHandlers => {
-                let obj: IThumbnailProvider = CloudFilesHandlers::new().into();
-                unsafe { obj.query(&iid, ppvobject).ok() }
+            unsafe {
+                *ppvobject = std::ptr::null_mut();
             }
-        }
+            if punkouter.is_some() {
+                return Err(windows::Win32::Foundation::CLASS_E_NOAGGREGATION.into());
+            }
+            if riid.is_null() {
+                return Err(E_POINTER.into());
+            }
+            let iid = unsafe { *riid };
+            match self.target {
+                FactoryTarget::ExplorerCommand(profile) => {
+                    let obj: IExplorerCommand = RootExplorerCommand::new(profile).into();
+                    unsafe { obj.query(&iid, ppvobject).ok() }
+                }
+                FactoryTarget::CloudFilesHandlers => {
+                    let obj: IThumbnailProvider = CloudFilesHandlers::new().into();
+                    unsafe { obj.query(&iid, ppvobject).ok() }
+                }
+            }
+        })
     }
 
     fn LockServer(&self, flock: BOOL) -> windows::core::Result<()> {
-        if flock.as_bool() {
-            DLL_REF_COUNT.fetch_add(1, Ordering::Relaxed);
-        } else {
-            DLL_REF_COUNT.fetch_sub(1, Ordering::Relaxed);
-        }
-        Ok(())
+        catch_com_result(|| {
+            if flock.as_bool() {
+                DLL_REF_COUNT.fetch_add(1, Ordering::Relaxed);
+            } else {
+                decrement_dll_ref();
+            }
+            Ok(())
+        })
     }
 }
 
@@ -688,13 +740,16 @@ pub unsafe extern "system" fn DllMain(
     fdw_reason: u32,
     _lpv_reserved: *mut c_void,
 ) -> BOOL {
-    if fdw_reason == DLL_PROCESS_ATTACH {
-        DLL_MODULE.store(hinst_dll.0 as isize, Ordering::Relaxed);
-        let _ = DisableThreadLibraryCalls(HMODULE(hinst_dll.0));
-    }
-    let _ = MAX_PATH;
-    let _ = std::mem::size_of::<IPropertyStore>();
-    TRUE
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if fdw_reason == DLL_PROCESS_ATTACH {
+            DLL_MODULE.store(hinst_dll.0 as isize, Ordering::Relaxed);
+            let _ = DisableThreadLibraryCalls(HMODULE(hinst_dll.0));
+        }
+        let _ = MAX_PATH;
+        let _ = std::mem::size_of::<IPropertyStore>();
+        TRUE
+    }))
+    .unwrap_or(FALSE)
 }
 
 /// Reports whether the COM server can be unloaded (`S_OK` when refcount is zero).
@@ -703,11 +758,14 @@ pub unsafe extern "system" fn DllMain(
 /// Safe to call from COM runtime threads.
 #[no_mangle]
 pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if DLL_REF_COUNT.load(Ordering::Relaxed) == 0 {
-        S_OK
-    } else {
-        S_FALSE
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if DLL_REF_COUNT.load(Ordering::Acquire) == 0 {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    }))
+    .unwrap_or(S_FALSE)
 }
 
 /// Returns an `IClassFactory` for the requested CLSID.
@@ -720,31 +778,33 @@ pub unsafe extern "system" fn DllGetClassObject(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    *ppv = std::ptr::null_mut();
-    if rclsid.is_null() || riid.is_null() {
-        return E_INVALIDARG;
-    }
+    catch_com_hresult(|| {
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        *ppv = std::ptr::null_mut();
+        if rclsid.is_null() || riid.is_null() {
+            return E_INVALIDARG;
+        }
 
-    let clsid = *rclsid;
-    let target = if clsid == CLSID_TRIM_SYNC_MENU {
-        FactoryTarget::ExplorerCommand(PROD_MENU_PROFILE)
-    } else if clsid == CLSID_TRIM_SYNC_MENU_TEST {
-        FactoryTarget::ExplorerCommand(TEST_MENU_PROFILE)
-    } else if clsid == CLSID_CLOUD_FILES_HANDLERS || clsid == CLSID_CLOUD_FILES_HANDLERS_TEST {
-        FactoryTarget::CloudFilesHandlers
-    } else {
-        return CLASS_E_CLASSNOTAVAILABLE;
-    };
+        let clsid = *rclsid;
+        let target = if clsid == CLSID_TRIM_SYNC_MENU {
+            FactoryTarget::ExplorerCommand(PROD_MENU_PROFILE)
+        } else if clsid == CLSID_TRIM_SYNC_MENU_TEST {
+            FactoryTarget::ExplorerCommand(TEST_MENU_PROFILE)
+        } else if clsid == CLSID_CLOUD_FILES_HANDLERS || clsid == CLSID_CLOUD_FILES_HANDLERS_TEST {
+            FactoryTarget::CloudFilesHandlers
+        } else {
+            return CLASS_E_CLASSNOTAVAILABLE;
+        };
 
-    let factory: IClassFactory = ClassFactory::new(target).into();
-    let hr = factory.query(riid, ppv);
-    if hr.is_err() && (*ppv).is_null() && hr == E_NOINTERFACE {
-        return E_NOINTERFACE;
-    }
-    hr
+        let factory: IClassFactory = ClassFactory::new(target).into();
+        let hr = factory.query(riid, ppv);
+        if hr.is_err() && (*ppv).is_null() && hr == E_NOINTERFACE {
+            return E_NOINTERFACE;
+        }
+        hr
+    })
 }
 
 #[cfg(test)]

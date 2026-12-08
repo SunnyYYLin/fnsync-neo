@@ -1,6 +1,9 @@
 ﻿/target/
+/dist/
+packaging/out/
 **/*.rs.bk
 *.pdb
 *.msix
 *.cer
 *.pfx
+*.zip

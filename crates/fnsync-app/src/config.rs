@@ -4,6 +4,9 @@ use std::path::PathBuf;
 
 use fnsync_proto::CONTEXT_MENU_PIPE_NAME;
 
+/// Default HTTP dashboard port used in production mode when `--port` is omitted.
+pub const DEFAULT_PRODUCTION_PORT: u16 = 18765;
+
 /// Parsed CLI options for `fnsync-app.exe`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CliArgs {
@@ -11,6 +14,8 @@ pub struct CliArgs {
     pub data_dir: Option<PathBuf>,
     /// Local HTTP dashboard port (`--port <u16>`, `0` = ephemeral).
     pub port: u16,
+    /// Whether `--port` was explicitly provided on the command line.
+    pub port_specified: bool,
     /// Custom named pipe path or name (`--pipe-name <name>`).
     pub pipe_name: Option<String>,
     /// Isolated mode (`--isolated`): temp/custom data dir, custom pipe, no registry/SyncRoot/autostart side effects.
@@ -64,6 +69,7 @@ impl CliArgs {
                     out.port = val
                         .parse::<u16>()
                         .map_err(|e| format!("invalid --port '{val}': {e}"))?;
+                    out.port_specified = true;
                 }
                 "--pipe-name" => {
                     let val = iter
@@ -91,6 +97,7 @@ impl CliArgs {
                     out.port = raw
                         .parse::<u16>()
                         .map_err(|e| format!("invalid --port '{raw}': {e}"))?;
+                    out.port_specified = true;
                 }
                 other if other.starts_with("--pipe-name=") => {
                     out.pipe_name = Some(other["--pipe-name=".len()..].to_string());
@@ -116,7 +123,7 @@ impl CliArgs {
          \n\
          OPTIONS:\n\
            --data-dir <path>           Directory for fnsync_state.sqlite and runtime logs\n\
-           --port <u16>                Local dashboard HTTP port (0 = ephemeral, default 0)\n\
+           --port <u16>                Local dashboard HTTP port (0 = ephemeral; default 18765, or 0 under --isolated)\n\
            --pipe-name <name>          Context menu pipe name or \\\\.\\pipe\\... path\n\
            --aumid <val>               Explicit fallback SyncRoot AUMID override\n\
            --sync-root-prefix <val>    Explicit SyncRoot ID prefix override\n\
@@ -167,9 +174,17 @@ impl RuntimeConfig {
             None => CONTEXT_MENU_PIPE_NAME.to_string(),
         };
 
+        let port = if cli.port_specified {
+            cli.port
+        } else if cli.isolated {
+            0
+        } else {
+            DEFAULT_PRODUCTION_PORT
+        };
+
         Self {
             data_dir,
-            port: cli.port,
+            port,
             pipe_name,
             isolated: cli.isolated,
             no_tray: cli.no_tray,
@@ -209,4 +224,34 @@ fn default_production_data_dir() -> PathBuf {
         return PathBuf::from(roaming).join("FnSync");
     }
     std::env::temp_dir().join("FnSync")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_config_port_defaults_and_overrides() {
+        let prod_default = RuntimeConfig::from_cli(CliArgs::parse::<[&str; 0], &str>([]).unwrap());
+        assert_eq!(prod_default.port, DEFAULT_PRODUCTION_PORT);
+        assert!(!prod_default.isolated);
+
+        let prod_ephemeral =
+            RuntimeConfig::from_cli(CliArgs::parse(["--port", "0"]).unwrap());
+        assert_eq!(prod_ephemeral.port, 0);
+
+        let prod_custom =
+            RuntimeConfig::from_cli(CliArgs::parse(["--port=19001"]).unwrap());
+        assert_eq!(prod_custom.port, 19001);
+
+        let iso_default =
+            RuntimeConfig::from_cli(CliArgs::parse(["--isolated"]).unwrap());
+        assert_eq!(iso_default.port, 0);
+        assert!(iso_default.isolated);
+
+        let iso_custom =
+            RuntimeConfig::from_cli(CliArgs::parse(["--isolated", "--port", "20001"]).unwrap());
+        assert_eq!(iso_custom.port, 20001);
+        assert!(iso_custom.isolated);
+    }
 }

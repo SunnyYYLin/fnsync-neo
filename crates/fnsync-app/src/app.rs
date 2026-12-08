@@ -24,6 +24,7 @@ pub struct AppInstance {
     pub shutdown_notify: Arc<Notify>,
     pipe_server: Option<PipeServer>,
     web_handle: Option<tokio::task::JoinHandle<()>>,
+    startup_tasks_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl AppInstance {
@@ -91,9 +92,12 @@ impl AppInstance {
             }
         }
 
-        if let Err(e) = engine.start_all_tasks().await {
-            tracing::warn!("start_all_tasks completed with error: {e}");
-        }
+        let engine_for_startup = Arc::clone(&engine);
+        let startup_tasks_handle = Some(runtime.spawn(async move {
+            if let Err(e) = engine_for_startup.start_all_tasks().await {
+                tracing::warn!("start_all_tasks completed with error: {e}");
+            }
+        }));
 
         tracing::info!(
             url = %dashboard_url,
@@ -112,6 +116,7 @@ impl AppInstance {
             shutdown_notify,
             pipe_server: Some(pipe_server),
             web_handle: Some(web_handle),
+            startup_tasks_handle,
         })
     }
 
@@ -147,6 +152,10 @@ impl AppInstance {
             {
                 abort_handle.abort();
             }
+        }
+
+        if let Some(handle) = self.startup_tasks_handle.take() {
+            handle.abort();
         }
 
         self.engine.shutdown().await?;

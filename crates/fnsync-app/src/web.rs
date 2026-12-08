@@ -1161,16 +1161,24 @@ async fn put_account_connection(
         .store
         .get_tasks_id_and_status_by_nas_acc_id(id)
         .map_err(ApiError::from_core)?;
-    for (task_id, status) in tasks {
-        if status != TaskStatus::Paused.as_i32() {
-            if let Err(e) = state.engine.reload_task(task_id).await {
-                tracing::warn!(
-                    task_id,
-                    acc_id = id,
-                    "reload_task after connection update failed: {e}"
-                );
+    let reload_ids: Vec<i64> = tasks
+        .into_iter()
+        .filter(|&(_, status)| status != TaskStatus::Paused.as_i32())
+        .map(|(task_id, _)| task_id)
+        .collect();
+    if !reload_ids.is_empty() {
+        let engine = Arc::clone(&state.engine);
+        tokio::spawn(async move {
+            for task_id in reload_ids {
+                if let Err(e) = engine.reload_task(task_id).await {
+                    tracing::warn!(
+                        task_id,
+                        acc_id = id,
+                        "reload_task after connection update failed: {e}"
+                    );
+                }
             }
-        }
+        });
     }
 
     Ok(Json(json!({ "ok": true })))
@@ -1587,9 +1595,12 @@ async fn post_task(
     }
 
     if !req.paused {
-        if let Err(e) = state.engine.start_task(task_id).await {
-            tracing::warn!(task_id, "start_task returned warning: {e}");
-        }
+        let engine = Arc::clone(&state.engine);
+        tokio::spawn(async move {
+            if let Err(e) = engine.start_task(task_id).await {
+                tracing::warn!(task_id, "background start_task returned warning: {e}");
+            }
+        });
     }
 
     let task = state
@@ -1681,7 +1692,10 @@ async fn put_task(
             .map_err(ApiError::from_core)?;
     }
 
-    let _ = state.engine.notify_filter_rule_changed(id).await;
+    let engine = Arc::clone(&state.engine);
+    tokio::spawn(async move {
+        let _ = engine.notify_filter_rule_changed(id).await;
+    });
     let updated = state
         .store
         .get_task(id)
@@ -1718,11 +1732,17 @@ async fn post_resume_task(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .engine
-        .resume_task(id)
-        .await
-        .map_err(ApiError::from_core)?;
+    let _task = state
+        .store
+        .get_task(id)
+        .map_err(ApiError::from_core)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id}")))?;
+    let engine = Arc::clone(&state.engine);
+    tokio::spawn(async move {
+        if let Err(e) = engine.resume_task(id).await {
+            tracing::warn!(task_id = id, "background resume_task failed: {e}");
+        }
+    });
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1730,11 +1750,17 @@ async fn post_reload_task(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .engine
-        .reload_task(id)
-        .await
-        .map_err(ApiError::from_core)?;
+    let _task = state
+        .store
+        .get_task(id)
+        .map_err(ApiError::from_core)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id}")))?;
+    let engine = Arc::clone(&state.engine);
+    tokio::spawn(async move {
+        if let Err(e) = engine.reload_task(id).await {
+            tracing::warn!(task_id = id, "background reload_task failed: {e}");
+        }
+    });
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1750,10 +1776,20 @@ async fn post_pause_all(State(state): State<AppState>) -> Result<Json<Value>, Ap
 
 async fn post_resume_all(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let tasks = state.store.get_all_tasks().map_err(ApiError::from_core)?;
-    for task in tasks {
-        if task.status == TaskStatus::Paused.as_i32() {
-            let _ = state.engine.resume_task(task.id).await;
-        }
+    let paused_ids: Vec<i64> = tasks
+        .into_iter()
+        .filter(|t| t.status == TaskStatus::Paused.as_i32())
+        .map(|t| t.id)
+        .collect();
+    if !paused_ids.is_empty() {
+        let engine = Arc::clone(&state.engine);
+        tokio::spawn(async move {
+            for task_id in paused_ids {
+                if let Err(e) = engine.resume_task(task_id).await {
+                    tracing::warn!(task_id, "background resume_task failed: {e}");
+                }
+            }
+        });
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -1783,7 +1819,10 @@ async fn put_task_folders(
         .store
         .set_folder_filters(id, &req.excluded_folders)
         .map_err(ApiError::from_core)?;
-    let _ = state.engine.reload_task(id).await;
+    let engine = Arc::clone(&state.engine);
+    tokio::spawn(async move {
+        let _ = engine.reload_task(id).await;
+    });
     Ok(Json(json!({ "ok": true, "excluded_folders": req.excluded_folders })))
 }
 
@@ -2759,6 +2798,73 @@ mod tests {
         assert_eq!(body_nas["error"], "nas_path_duplicate");
 
         assert_eq!(state.store.get_all_tasks().unwrap().len(), 1);
+        state.shutdown_notify.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn resume_and_reload_return_404_when_missing_and_post_task_returns_promptly() {
+        let (dir, state, base) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        let resp_resume_missing = client
+            .post(format!("{base}/api/tasks/99999/resume"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_resume_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let resp_reload_missing = client
+            .post(format!("{base}/api/tasks/99999/reload"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_reload_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let acc_id = state
+            .store
+            .insert_nas_account(&NasAccountCreate {
+                nas_id: "machine-async-create".into(),
+                uid: 1000,
+                nas_name: "TestNAS".into(),
+                address: "127.0.0.1:5667".into(),
+                username: "tester".into(),
+                conn_type: "ip".into(),
+                secret_data: String::new(),
+                long_token: "lt".into(),
+                token: "tk".into(),
+                failed_code: 0,
+                pub_key: String::new(),
+                secret: "sec".into(),
+                si: String::new(),
+                computer_name: "PC".into(),
+                fnos_version: String::new(),
+                cookie: String::new(),
+            })
+            .unwrap();
+        let sync_dir = dir.path().join("AsyncCreateDir");
+        std::fs::create_dir_all(&sync_dir).unwrap();
+
+        let started = std::time::Instant::now();
+        let resp_create = client
+            .post(format!("{base}/api/tasks"))
+            .json(&json!({
+                "name": "AsyncCreate",
+                "nas_acc_id": acc_id,
+                "mode": "bisynchronous",
+                "nas_path": "/vol2/1000/sync/AsyncCreate",
+                "pc_path": sync_dir.to_string_lossy().into_owned(),
+                "open_cloud": false,
+                "paused": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_create.status(), reqwest::StatusCode::CREATED);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "POST /api/tasks should return promptly instead of blocking on network/reconcile"
+        );
+
         state.shutdown_notify.notify_waiters();
     }
 }

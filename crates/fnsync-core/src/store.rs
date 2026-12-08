@@ -1582,6 +1582,21 @@ impl Store {
         Ok(deleted)
     }
 
+    /// Deletes all base version records for `(local_root, remote_root)`.
+    pub fn delete_base_versions_for_root(
+        &self,
+        local_root: &str,
+        remote_root: &str,
+    ) -> CoreResult<usize> {
+        let conn = self.lock_conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM file_base_versions
+             WHERE local_root = ?1 AND remote_root = ?2",
+            params![normalize_db_path(local_root), normalize_db_path(remote_root)],
+        )?;
+        Ok(deleted)
+    }
+
     /// Rewrites `local_path` and `remote_path` prefixes atomically on directory move/rename (`04` §7.1).
     pub fn rename_base_version_prefix(
         &self,
@@ -2603,5 +2618,38 @@ mod tests {
             .unwrap();
         assert_eq!(resp.total, 0);
         assert_eq!(store.prune_logs_by_retention(u64::MAX, u64::MAX).unwrap(), 0);
+    }
+
+    #[test]
+    fn delete_base_versions_for_root_isolates_by_root() {
+        let store = Store::open_in_memory().unwrap();
+        let lr1 = r"C:\Sync\Pictures";
+        let rr1 = "/vol2/1000/sync/Pictures";
+        let lr2 = r"C:\Sync\Music";
+        let rr2 = "/vol2/1000/sync/Music";
+        for (lr, rr, lp, rp) in [
+            (lr1, rr1, r"C:\Sync\Pictures\a.jpg", "a.jpg"),
+            (lr1, rr1, r"C:\Sync\Pictures\sub\b.jpg", "sub/b.jpg"),
+            (lr2, rr2, r"C:\Sync\Music\c.mp3", "c.mp3"),
+        ] {
+            store
+                .upsert_base_version(&BaseVersionRecord {
+                    local_root: lr.into(),
+                    remote_root: rr.into(),
+                    local_path: lp.into(),
+                    remote_path: rp.into(),
+                    server_version: 1,
+                    content_version: 1,
+                    local_size: Some(10),
+                    local_mtime: Some(10),
+                    updated_at: 10,
+                })
+                .unwrap();
+        }
+
+        let deleted = store.delete_base_versions_for_root(lr1, rr1).unwrap();
+        assert_eq!(deleted, 2);
+        assert!(store.list_base_versions_for_root(lr1, rr1).unwrap().is_empty());
+        assert_eq!(store.list_base_versions_for_root(lr2, rr2).unwrap().len(), 1);
     }
 }

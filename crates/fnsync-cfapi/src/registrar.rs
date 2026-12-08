@@ -250,6 +250,8 @@ pub fn build_cf_sync_registration(cfg: &SyncRootConfig) -> CfSyncRegistrationSpe
 /// Result returned by [`register_sync_root`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisterResult {
+    /// Whether the SyncRoot was newly registered on this folder (false when updating an existing matching registration).
+    pub was_newly_registered: bool,
     /// Whether WinRT query verification succeeded (`false` is tolerated when elevated).
     pub verified_via_winrt: bool,
     /// Whether fallback `AUMID` was written to the registry.
@@ -502,6 +504,7 @@ fn register_sync_root_in_mta(cfg: &SyncRootConfig) -> CfResult<RegisterResult> {
         .cast()
         .map_err(|e| CfError::from_windows_error("StorageFolder::cast<IStorageFolder>", e))?;
 
+    let mut already_registered = false;
     if let Ok(existing) = StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder_iface) {
         if let Ok(existing_id_h) = existing.Id() {
             let existing_id = existing_id_h.to_string_lossy();
@@ -512,8 +515,10 @@ fn register_sync_root_in_mta(cfg: &SyncRootConfig) -> CfResult<RegisterResult> {
                     existing_id
                 )));
             }
+            already_registered = existing_id.eq_ignore_ascii_case(&cfg.sync_root_id);
         }
     }
+    let was_newly_registered = !already_registered;
 
     let info = StorageProviderSyncRootInfo::new()
         .map_err(|e| CfError::from_windows_error("StorageProviderSyncRootInfo::new", e))?;
@@ -578,6 +583,7 @@ fn register_sync_root_in_mta(cfg: &SyncRootConfig) -> CfResult<RegisterResult> {
     };
 
     Ok(RegisterResult {
+        was_newly_registered,
         verified_via_winrt,
         wrote_fallback_aumid,
         registered_explorer_clsid,

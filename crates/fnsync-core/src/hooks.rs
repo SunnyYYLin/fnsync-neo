@@ -136,7 +136,10 @@ pub trait CloudFilesHook: Send + Sync {
     }
 
     /// Registers a task's sync root with Windows StorageProvider / Cloud Files.
-    async fn register_sync_root(&self, task: &Task) -> CoreResult<()>;
+    ///
+    /// Returns `true` when the sync root was freshly registered (not already
+    /// registered under the same SyncRoot ID).
+    async fn register_sync_root(&self, task: &Task) -> CoreResult<bool>;
 
     /// Unregisters a task's sync root.
     async fn unregister_sync_root(&self, task: &Task) -> CoreResult<()>;
@@ -184,8 +187,8 @@ pub struct NoopCloudFilesHook;
 
 #[async_trait]
 impl CloudFilesHook for NoopCloudFilesHook {
-    async fn register_sync_root(&self, _task: &Task) -> CoreResult<()> {
-        Ok(())
+    async fn register_sync_root(&self, _task: &Task) -> CoreResult<bool> {
+        Ok(false)
     }
 
     async fn unregister_sync_root(&self, _task: &Task) -> CoreResult<()> {

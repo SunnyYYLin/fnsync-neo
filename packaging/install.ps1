@@ -80,7 +80,11 @@ $testDataDir = Join-Path $env:LOCALAPPDATA "FnSync-ARM64-Test"
 $targetDb = Join-Path $DataDir "fnsync_state.sqlite"
 $sourceDb = Join-Path $testDataDir "fnsync_state.sqlite"
 if ($MigrateFromTest) {
-    # Unregister isolated FnSyncArm64Test!Task-* SyncRoots before formal SyncRoot IDs take over
+    # Unregister isolated FnSyncArm64Test!Task-* SyncRoots before formal SyncRoot IDs take over.
+    # Note: unregistering evicts dehydrated Cloud Files placeholders from disk; on first startup
+    # registering the new FnSyncArm64!Task-* SyncRoots, fnsync-app automatically detects the fresh
+    # SyncRoot registration and clears migrated file_base_versions so re-indexing downloads
+    # placeholders instead of emitting false DeleteRemote operations.
     foreach ($hive in @("HKLM:", "HKCU:")) {
         $srmBase = "$hive\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"
         if (Test-Path $srmBase) {

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1346,6 +1347,7 @@ async fn mock_nas_client_auth_and_event_ws_handshake() {
 struct MockCloudFilesHook {
     states: Mutex<HashMap<PathBuf, PlaceholderState>>,
     actions: Mutex<Vec<String>>,
+    newly_registered: AtomicBool,
 }
 
 impl MockCloudFilesHook {
@@ -1353,15 +1355,24 @@ impl MockCloudFilesHook {
         Self {
             states: Mutex::new(HashMap::new()),
             actions: Mutex::new(Vec::new()),
+            newly_registered: AtomicBool::new(false),
+        }
+    }
+
+    fn with_newly_registered(newly_registered: bool) -> Self {
+        Self {
+            states: Mutex::new(HashMap::new()),
+            actions: Mutex::new(Vec::new()),
+            newly_registered: AtomicBool::new(newly_registered),
         }
     }
 }
 
 #[async_trait]
 impl CloudFilesHook for MockCloudFilesHook {
-    async fn register_sync_root(&self, task: &Task) -> CoreResult<()> {
+    async fn register_sync_root(&self, task: &Task) -> CoreResult<bool> {
         self.actions.lock().unwrap().push(format!("register:{}", task.id));
-        Ok(())
+        Ok(self.newly_registered.load(Ordering::Relaxed))
     }
     async fn unregister_sync_root(&self, task: &Task) -> CoreResult<()> {
         self.actions.lock().unwrap().push(format!("unregister:{}", task.id));
@@ -1605,4 +1616,114 @@ async fn event_ws_del_watch_then_immediate_shutdown_never_hangs() {
     }
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn freshly_registered_sync_root_clears_stale_base_versions() {
+    let dir = TempDir::new().unwrap();
+    let sync_root = dir.path().join("Pictures");
+    std::fs::create_dir_all(&sync_root).unwrap();
+
+    let store = Store::open_in_memory().unwrap();
+    let acc_id = store.insert_nas_account(&default_nas_account()).unwrap();
+    let nas_root = "/vol2/1000/sync/Pictures";
+    let task_id = store
+        .create_task(&default_task_create(
+            acc_id,
+            &sync_root.to_string_lossy(),
+            nas_root,
+            true,
+        ))
+        .unwrap();
+
+    let rel_path = "Xiaomi13/DCIM/Camera/IMG_001.jpg";
+    store
+        .upsert_base_version(&BaseVersionRecord {
+            local_root: sync_root.to_string_lossy().into_owned(),
+            remote_root: nas_root.to_string(),
+            local_path: sync_root.join("Xiaomi13\\DCIM\\Camera\\IMG_001.jpg").to_string_lossy().into_owned(),
+            remote_path: rel_path.to_string(),
+            server_version: 100,
+            content_version: 1,
+            local_size: Some(12345),
+            local_mtime: Some(100),
+            updated_at: 100,
+        })
+        .unwrap();
+
+    let hook = Arc::new(MockCloudFilesHook::with_newly_registered(true));
+    let engine = SyncEngine::new(store.clone(), hook, SyncEngineConfig::default());
+    let _ = engine.start_task(task_id).await;
+
+    let cleared_base = store
+        .get_base_version(&sync_root.to_string_lossy(), nas_root, rel_path)
+        .unwrap();
+    assert!(cleared_base.is_none(), "stale base_version must be cleared on fresh SyncRoot registration");
+
+    let remote = RemoteEntryMeta {
+        is_dir: false,
+        size: 12345,
+        mtime_secs: 100,
+        version: Some(100),
+        deleted: false,
+    };
+    let action = three_way_diff(cleared_base.as_ref(), None, Some(&remote), SyncMode::Bisynchronous, false);
+    assert_eq!(action, ThreeWayAction::Download);
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn already_registered_sync_root_preserves_base_versions() {
+    let dir = TempDir::new().unwrap();
+    let sync_root = dir.path().join("Pictures");
+    std::fs::create_dir_all(&sync_root).unwrap();
+
+    let store = Store::open_in_memory().unwrap();
+    let acc_id = store.insert_nas_account(&default_nas_account()).unwrap();
+    let nas_root = "/vol2/1000/sync/Pictures";
+    let task_id = store
+        .create_task(&default_task_create(
+            acc_id,
+            &sync_root.to_string_lossy(),
+            nas_root,
+            true,
+        ))
+        .unwrap();
+
+    let rel_path = "Xiaomi13/DCIM/Camera/IMG_001.jpg";
+    store
+        .upsert_base_version(&BaseVersionRecord {
+            local_root: sync_root.to_string_lossy().into_owned(),
+            remote_root: nas_root.to_string(),
+            local_path: sync_root.join("Xiaomi13\\DCIM\\Camera\\IMG_001.jpg").to_string_lossy().into_owned(),
+            remote_path: rel_path.to_string(),
+            server_version: 100,
+            content_version: 1,
+            local_size: Some(12345),
+            local_mtime: Some(100),
+            updated_at: 100,
+        })
+        .unwrap();
+
+    let hook = Arc::new(MockCloudFilesHook::with_newly_registered(false));
+    let engine = SyncEngine::new(store.clone(), hook, SyncEngineConfig::default());
+    let _ = engine.start_task(task_id).await;
+
+    let preserved_base = store
+        .get_base_version(&sync_root.to_string_lossy(), nas_root, rel_path)
+        .unwrap();
+    assert!(preserved_base.is_some(), "existing SyncRoot registration must preserve normal base versions");
+
+    let remote = RemoteEntryMeta {
+        is_dir: false,
+        size: 12345,
+        mtime_secs: 100,
+        version: Some(100),
+        deleted: false,
+    };
+    let action = three_way_diff(preserved_base.as_ref(), None, Some(&remote), SyncMode::Bisynchronous, false);
+    assert_eq!(action, ThreeWayAction::DeleteRemote);
+
+    engine.shutdown().await.unwrap();
 }

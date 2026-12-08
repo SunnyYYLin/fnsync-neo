@@ -328,7 +328,23 @@ impl SyncEngine {
         // Register & connect Cloud Files sync root if `open_cloud == 1`.
         let cloud_enabled = task.open_cloud != 0 && task.mode.supports_open_cloud();
         if cloud_enabled {
-            self.cf_hook.register_sync_root(&task).await?;
+            let was_newly_registered = self.cf_hook.register_sync_root(&task).await?;
+            if was_newly_registered {
+                // Fresh SyncRoot registration (new SyncRoot ID, re-created folder, or migration
+                // after old SyncRoot unregistration) has no surviving dehydrated placeholders from
+                // an earlier SyncRoot; clear stale baselines so reconcile re-indexes instead of
+                // interpreting missing placeholders as user deletions (`DeleteRemote`).
+                let cleared = self
+                    .store
+                    .delete_base_versions_for_root(&task.pc_path, &task.nas_path)?;
+                if cleared > 0 {
+                    tracing::warn!(
+                        task_id = task.id,
+                        cleared_base_versions = cleared,
+                        "cleared stale base versions after fresh SyncRoot registration"
+                    );
+                }
+            }
             self.cf_hook.connect_sync_root(&task).await?;
         }
 
@@ -1777,10 +1793,10 @@ async fn reconcile_task_tree_with(
     all_paths.sort();
     all_paths.dedup();
 
+    let mut planned: Vec<(String, ThreeWayAction)> = Vec::with_capacity(all_paths.len());
+    let mut delete_remote_count = 0usize;
+    let mut delete_local_count = 0usize;
     for rel in all_paths {
-        if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
-            return Err(CoreError::Cancelled("reconcile cancelled by shutdown".into()));
-        }
         let base = base_map.get(&rel);
         let local_meta = local_map.get(&rel);
         let remote_meta = remote_map.get(&rel);
@@ -1791,6 +1807,34 @@ async fn reconcile_task_tree_with(
             task.mode,
             modify_missing_as_create,
         );
+        match action {
+            ThreeWayAction::DeleteRemote => delete_remote_count += 1,
+            ThreeWayAction::DeleteLocal => delete_local_count += 1,
+            _ => {}
+        }
+        planned.push((rel, action));
+    }
+
+    if delete_remote_count >= 50 || delete_local_count >= 50 {
+        tracing::warn!(
+            task_id = task.id,
+            task_name = %task.name,
+            delete_remote_count,
+            delete_local_count,
+            remote_count = remote_map.len(),
+            local_count = local_map.len(),
+            base_count = base_map.len(),
+            "reconcile planned bulk deletes"
+        );
+    }
+
+    for (rel, action) in planned {
+        if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(CoreError::Cancelled("reconcile cancelled by shutdown".into()));
+        }
+        let base = base_map.get(&rel);
+        let local_meta = local_map.get(&rel);
+        let remote_meta = remote_map.get(&rel);
 
         let item_res = if let Some(rx) = shutdown_rx.as_deref_mut() {
             tokio::select! {
@@ -2454,6 +2498,7 @@ async fn execute_three_way_action(
                 if task.open_cloud != 0 && !cf_hook.is_isolated() && local_meta.is_none() {
                     echo.suppress(rel_path);
                     let node_id = ensure_node_uuid(store, task.id, rel_path, NodeType::File)?;
+                    let local_path_str = local_path.to_string_lossy().into_owned();
                     let _ = cf_hook
                         .create_placeholder(PlaceholderCreateRequest {
                             task_id: task.id,
@@ -2468,6 +2513,22 @@ async fn execute_three_way_action(
                             mark_in_sync: true,
                         })
                         .await?;
+                    let server_version = rm.version.unwrap_or(if rm.mtime_secs > 0 {
+                        rm.mtime_secs as i64
+                    } else {
+                        1
+                    });
+                    store.upsert_base_version(&BaseVersionRecord {
+                        local_root: task.pc_path.clone(),
+                        remote_root: task.nas_path.clone(),
+                        local_path: local_path_str,
+                        remote_path: rel_path.to_string(),
+                        server_version,
+                        content_version: 1,
+                        local_size: Some(rm.size as i64),
+                        local_mtime: Some(rm.mtime_secs as i64),
+                        updated_at: now_secs(),
+                    })?;
                 } else {
                     execute_download(ctx, rel_path, &local_path, rm).await?;
                 }

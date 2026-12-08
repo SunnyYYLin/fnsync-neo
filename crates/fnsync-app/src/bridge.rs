@@ -367,10 +367,10 @@ impl CloudFilesHook for CloudFilesBridge {
         self.isolated
     }
 
-    async fn register_sync_root(&self, task: &Task) -> CoreResult<()> {
+    async fn register_sync_root(&self, task: &Task) -> CoreResult<bool> {
         if self.isolated {
             tracing::debug!(task_id = task.id, "isolated mode: skipping register_sync_root");
-            return Ok(());
+            return Ok(false);
         }
         let cfg = self.build_sync_root_config(task);
         let path = cfg.sync_root_path.clone();
@@ -383,10 +383,12 @@ impl CloudFilesHook for CloudFilesBridge {
             .map(|res| {
                 tracing::info!(
                     task_id = task.id,
+                    newly_registered = res.was_newly_registered,
                     verified = res.verified_via_winrt,
                     aumid = res.wrote_fallback_aumid,
                     "registered Windows Cloud Files sync root"
                 );
+                res.was_newly_registered
             })
             .map_err(cf_err_to_core)
     }

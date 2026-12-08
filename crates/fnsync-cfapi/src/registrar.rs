@@ -24,9 +24,10 @@ use windows::Win32::Storage::CloudFilters::{
     CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+    KEY_WRITE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
+    REG_VALUE_TYPE,
 };
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
@@ -332,10 +333,23 @@ fn bytes_to_ibuffer(bytes: &[u8]) -> CfResult<IBuffer> {
         .map_err(|e| CfError::from_windows_error("DataWriter::DetachBuffer", e))
 }
 
-fn has_msix_package_prefix(prefix: &str) -> bool {
-    if prefix.is_empty() {
+fn package_full_name_matches_family(full_name: &str, family_name: &str) -> bool {
+    let full = full_name.trim().to_ascii_lowercase();
+    let family = family_name.trim().to_ascii_lowercase();
+    if full.is_empty() || family.is_empty() {
         return false;
     }
+    if let Some((pkg_name, pub_id)) = family.rsplit_once('_') {
+        if !pkg_name.is_empty() && !pub_id.is_empty() {
+            let prefix = format!("{pkg_name}_");
+            let suffix = format!("_{pub_id}");
+            return full.starts_with(&prefix) && full.ends_with(&suffix);
+        }
+    }
+    full == family || full.starts_with(&format!("{family}_"))
+}
+
+fn any_installed_msix_package(mut predicate: impl FnMut(&str) -> bool) -> bool {
     for subkey in [ACTIVATABLE_PACKAGES_KEY, REPO_PACKAGES_KEY] {
         let wide = str_to_wide_null(subkey);
         let mut hkey = HKEY::default();
@@ -365,7 +379,7 @@ fn has_msix_package_prefix(prefix: &str) -> bool {
             }
             if enum_err.is_ok() {
                 let name = String::from_utf16_lossy(&buf[..len as usize]);
-                if name.starts_with(prefix) {
+                if predicate(&name) {
                     return true;
                 }
                 idx += 1;
@@ -375,6 +389,87 @@ fn has_msix_package_prefix(prefix: &str) -> bool {
         }
     }
     false
+}
+
+fn has_msix_package_prefix(prefix: &str) -> bool {
+    !prefix.is_empty() && any_installed_msix_package(|name| name.starts_with(prefix))
+}
+
+fn is_aumid_package_installed(aumid: &str) -> bool {
+    let family = aumid.split('!').next().unwrap_or("").trim();
+    !family.is_empty()
+        && any_installed_msix_package(|name| package_full_name_matches_family(name, family))
+}
+
+fn reg_read_sz(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
+    let subkey_w = str_to_wide_null(subkey);
+    let mut hkey = HKEY::default();
+    let open_err = unsafe { RegOpenKeyExW(root, PCWSTR(subkey_w.as_ptr()), 0, KEY_READ, &mut hkey) };
+    if open_err.is_err() {
+        return None;
+    }
+    let _guard = OwnedRegKey(hkey);
+    let name_w = str_to_wide_null(value_name);
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut byte_len = 0u32;
+    let query_err = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if query_err.is_err() || byte_len == 0 || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) {
+        return None;
+    }
+    let mut wide = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let mut actual_bytes = (wide.len() * std::mem::size_of::<u16>()) as u32;
+    let read_err = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(wide.as_mut_ptr().cast::<u8>()),
+            Some(&mut actual_bytes),
+        )
+    };
+    if read_err.is_err() {
+        return None;
+    }
+    let u16_len = (actual_bytes as usize / 2).min(wide.len());
+    let text = String::from_utf16_lossy(&wide[..u16_len]);
+    Some(text.trim_end_matches('\0').to_string())
+}
+
+fn reg_delete_value_if_present(root: HKEY, subkey: &str, value_name: &str) {
+    let subkey_w = str_to_wide_null(subkey);
+    let mut hkey = HKEY::default();
+    let open_err =
+        unsafe { RegOpenKeyExW(root, PCWSTR(subkey_w.as_ptr()), 0, KEY_WRITE, &mut hkey) };
+    if open_err.is_err() {
+        return;
+    }
+    let _guard = OwnedRegKey(hkey);
+    let name_w = str_to_wide_null(value_name);
+    let del_err = unsafe { RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr())) };
+    if del_err != ERROR_FILE_NOT_FOUND && del_err != ERROR_PATH_NOT_FOUND {
+        let _ = del_err;
+    }
+}
+
+fn sanitize_stale_aumid(sync_root_id: &str) {
+    let key_path = format!(r"{SYNC_ROOT_MANAGER_KEY}\{sync_root_id}");
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        if let Some(existing) = reg_read_sz(root, &key_path, "AUMID") {
+            if !is_aumid_package_installed(&existing) {
+                reg_delete_value_if_present(root, &key_path, "AUMID");
+            }
+        }
+    }
 }
 
 fn reg_create_and_set_sz(
@@ -504,6 +599,8 @@ fn register_sync_root_in_mta(cfg: &SyncRootConfig) -> CfResult<RegisterResult> {
         .cast()
         .map_err(|e| CfError::from_windows_error("StorageFolder::cast<IStorageFolder>", e))?;
 
+    sanitize_stale_aumid(&cfg.sync_root_id);
+
     let mut already_registered = false;
     if let Ok(existing) = StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder_iface) {
         if let Ok(existing_id_h) = existing.Id() {
@@ -561,19 +658,27 @@ fn register_sync_root_in_mta(cfg: &SyncRootConfig) -> CfResult<RegisterResult> {
     StorageProviderSyncRootManager::Register(&info)
         .map_err(|e| CfError::from_windows_error("StorageProviderSyncRootManager::Register", e))?;
 
-    let verified_via_winrt =
-        StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(&cfg.sync_root_id))
-            .is_ok();
-
     let wrote_fallback_aumid = if let Some(ref aumid) = cfg.explicit_aumid {
-        write_fallback_aumid(&cfg.sync_root_id, aumid)?;
-        true
-    } else if !has_msix_package_prefix(&cfg.package_family_prefix) {
+        if is_aumid_package_installed(aumid) {
+            write_fallback_aumid(&cfg.sync_root_id, aumid)?;
+            true
+        } else {
+            sanitize_stale_aumid(&cfg.sync_root_id);
+            false
+        }
+    } else if !has_msix_package_prefix(&cfg.package_family_prefix)
+        && is_aumid_package_installed(&cfg.fallback_aumid)
+    {
         write_fallback_aumid(&cfg.sync_root_id, &cfg.fallback_aumid)?;
         true
     } else {
+        sanitize_stale_aumid(&cfg.sync_root_id);
         false
     };
+
+    let verified_via_winrt =
+        StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(&cfg.sync_root_id))
+            .is_ok();
 
     let registered_explorer_clsid = if let Some(ref clsid) = cfg.explorer_clsid {
         register_explorer_namespace(clsid, &cfg.display_name, &icon_path)?;
@@ -695,5 +800,29 @@ mod tests {
         assert!(!sync_root_id_conflicts("FnSync!Task-3", "fnsync!task-3"));
         assert!(!sync_root_id_conflicts("", "FnSync!Task-4"));
         assert!(sync_root_id_conflicts("FnSync!Task-3", "FnSync!Task-4"));
+    }
+
+    #[test]
+    fn package_full_name_matches_family_checks_name_and_publisher() {
+        assert!(package_full_name_matches_family(
+            "com.fn-sync-test.re_0.1.0.0_arm64__dmzm7r879bztj",
+            "com.fn-sync-test.re_dmzm7r879bztj"
+        ));
+        assert!(package_full_name_matches_family(
+            "COM.FN-SYNC-TEST.RE_0.1.0.0_ARM64__DMZM7R879BZTJ",
+            "com.fn-sync-test.re_dmzm7r879bztj"
+        ));
+        assert!(!package_full_name_matches_family(
+            "com.fn-sync-test.re_0.1.0.0_arm64__wrongpubid00",
+            "com.fn-sync-test.re_dmzm7r879bztj"
+        ));
+        assert!(!package_full_name_matches_family(
+            "com.other.app_0.1.0.0_arm64__dmzm7r879bztj",
+            "com.fn-sync-test.re_dmzm7r879bztj"
+        ));
+        assert!(!package_full_name_matches_family(
+            "com.fn-sync-client.app_0.2.3.0_x64__63bvr9rkhv4y8",
+            "com.fn-sync-test.re_dmzm7r879bztj"
+        ));
     }
 }

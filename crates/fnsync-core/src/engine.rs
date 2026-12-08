@@ -538,7 +538,30 @@ impl SyncEngine {
                                         client,
                                         echo: echo.clone(),
                                     };
-                                    if let Err(e) = handle_local_batch(&ctx, events).await {
+                                    let batch_res = match handle_local_batch(&ctx, &events).await {
+                                        Err(e) if e.is_auth_expired() => {
+                                            tracing::info!(
+                                                task_id = task_clone.id,
+                                                nas_acc_id = task_clone.nas_acc_id,
+                                                "local batch auth expired; refreshing account token"
+                                            );
+                                            if refresh_account_token_with(
+                                                &store,
+                                                &config,
+                                                &runtimes,
+                                                task_clone.nas_acc_id,
+                                            )
+                                            .await
+                                            .is_ok()
+                                            {
+                                                handle_local_batch(&ctx, &events).await
+                                            } else {
+                                                Err(e)
+                                            }
+                                        }
+                                        other => other,
+                                    };
+                                    if let Err(e) = batch_res {
                                         tracing::warn!(task_id = task_clone.id, "local batch error: {e}");
                                         if e.is_transient() {
                                             status.emit(EngineEvent::NetworkStateChanged {
@@ -580,7 +603,30 @@ impl SyncEngine {
                                         client,
                                         echo: echo.clone(),
                                     };
-                                    if let Err(e) = handle_nas_event_batch(&ctx, &filter_clone, ev).await {
+                                    let nas_res = match handle_nas_event_batch(&ctx, &filter_clone, ev.clone()).await {
+                                        Err(e) if e.is_auth_expired() => {
+                                            tracing::info!(
+                                                task_id = task_clone.id,
+                                                nas_acc_id = task_clone.nas_acc_id,
+                                                "NAS event batch auth expired; refreshing account token"
+                                            );
+                                            if refresh_account_token_with(
+                                                &store,
+                                                &config,
+                                                &runtimes,
+                                                task_clone.nas_acc_id,
+                                            )
+                                            .await
+                                            .is_ok()
+                                            {
+                                                handle_nas_event_batch(&ctx, &filter_clone, ev).await
+                                            } else {
+                                                Err(e)
+                                            }
+                                        }
+                                        other => other,
+                                    };
+                                    if let Err(e) = nas_res {
                                         tracing::warn!(task_id = task_clone.id, "NAS event error: {e}");
                                     }
                                 }
@@ -2004,7 +2050,7 @@ async fn connect_task_transport_with(
     Ok((sync_client, Arc::new(event_ws), nas_rx))
 }
 
-async fn handle_local_batch(ctx: &TaskExecCtx, events: Vec<LocalFsEvent>) -> CoreResult<()> {
+async fn handle_local_batch(ctx: &TaskExecCtx, events: &[LocalFsEvent]) -> CoreResult<()> {
     tracing::info!(
         task_id = ctx.task.id,
         count = events.len(),
@@ -2014,8 +2060,8 @@ async fn handle_local_batch(ctx: &TaskExecCtx, events: Vec<LocalFsEvent>) -> Cor
     let mut deferred_err: Option<CoreError> = None;
 
     for ev in events {
-        let rel = event_rel_path(&ev).to_string();
-        if let Err(e) = handle_local_event(ctx, &pc_root, ev).await {
+        let rel = event_rel_path(ev).to_string();
+        if let Err(e) = handle_local_event(ctx, &pc_root, ev.clone()).await {
             tracing::warn!(
                 task_id = ctx.task.id,
                 rel_path = %rel,

@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::{CoreError, CoreResult};
 use crate::hooks::HydrationSink;
-use crate::sync_client::{GenApplyRequest, SyncClient, SyncResponseMeta};
+use crate::sync_client::{DownloadStreamResponse, GenApplyRequest, SyncClient, SyncResponseMeta};
 
 /// Maximum file size (`64 MiB`) eligible for in-memory `fast_rsync` diff/apply.
 ///
@@ -397,6 +397,26 @@ pub async fn hydrate_to_sink(
         }
     };
 
+    hydrate_response_to_sink(
+        client,
+        stream_resp,
+        expected_size,
+        start_offset,
+        sink,
+        progress_cb,
+    )
+    .await
+}
+
+/// Streams an already-opened [`DownloadStreamResponse`] directly into a [`HydrationSink`].
+pub async fn hydrate_response_to_sink(
+    client: &SyncClient,
+    stream_resp: DownloadStreamResponse,
+    expected_size: u64,
+    start_offset: u64,
+    sink: &mut dyn HydrationSink,
+    progress_cb: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+) -> CoreResult<DownloadOutcome> {
     let meta = stream_resp.meta.clone();
     let total_expected = meta.origin_len.unwrap_or(expected_size);
     let mut offset = meta.content_offset.unwrap_or(start_offset);

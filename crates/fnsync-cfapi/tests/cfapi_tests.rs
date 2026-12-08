@@ -616,3 +616,48 @@ fn demand_writer_fail_is_idempotent_and_drop_fails_unfinished_writer() {
     assert_eq!(drop_chunks.len(), 1);
     assert_eq!(drop_chunks[0].2, 0xC000_0001_u32 as i32);
 }
+
+#[test]
+fn demand_writer_batched_4kib_aligned_flush_and_zero_loss() {
+    let sink = MockSink::recording();
+    let total_len: usize = (200 * 1024) + 123;
+    let payload: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
+
+    let mut writer = DemandWriter::with_sink(
+        Box::new(Arc::clone(&sink)),
+        None,
+        total_len as u64,
+        0,
+    )
+    .unwrap();
+    writer.set_max_flush_bytes(64 * 1024);
+
+    // Feed 100 KiB twice + 123 bytes -> expect 4 KiB-aligned batched flushes <= 64 KiB
+    writer.write(&payload[..100 * 1024]).unwrap();
+    writer.write(&payload[100 * 1024..200 * 1024]).unwrap();
+    writer.write(&payload[200 * 1024..]).unwrap();
+    writer.finish().unwrap();
+
+    assert_eq!(writer.bytes_written(), total_len as u64);
+    let chunks = sink.chunks.lock().unwrap();
+    assert!(
+        chunks.len() <= 8,
+        "expected batched 64 KiB-capped flushes (<= 8), got {}",
+        chunks.len()
+    );
+    let mut reassembled = Vec::with_capacity(total_len);
+    let mut expected_offset = 0i64;
+    for (idx, (offset, bytes, status)) in chunks.iter().enumerate() {
+        assert_eq!(*offset, expected_offset);
+        assert_eq!(*status, 0);
+        if idx + 1 < chunks.len() {
+            assert_eq!(bytes.len() % DEMAND_WRITER_FLUSH_BYTES, 0);
+            assert!(bytes.len() <= 64 * 1024);
+        } else {
+            assert_eq!(bytes.len(), total_len % DEMAND_WRITER_FLUSH_BYTES);
+        }
+        expected_offset += bytes.len() as i64;
+        reassembled.extend_from_slice(bytes);
+    }
+    assert_eq!(reassembled, payload);
+}

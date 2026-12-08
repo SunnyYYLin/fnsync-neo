@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fnsync_proto::{
     DEMAND_WRITER_FLUSH_BYTES, DEMAND_WRITER_RING_BYTES, HYDRATION_RETRY_DELAYS_MS,
@@ -26,7 +26,11 @@ use windows_core::{HRESULT, PROPVARIANT};
 
 use crate::cldapi::{ensure_min_windows_version, CldApi};
 use crate::error::{CfError, CfResult};
+use crate::placeholder::to_win32_path_string;
 use crate::shell_notify::str_to_wide_null;
+
+/// Default batched flush size (`256 KiB` = 64 × 4 KiB) used in production [`DemandWriter::new`].
+pub const DEMAND_WRITER_DEFAULT_MAX_FLUSH_BYTES: usize = 256 * 1024;
 
 /// `HRESULT` values that trigger `DemandWriter` exponential backoff (`04` §4.2).
 pub const RETRYABLE_TRANSFER_HRS: [i32; 3] = [
@@ -201,7 +205,7 @@ impl ShellProgressReporter {
     /// Writes `[completed, total]` to `PKEY_StorageProviderTransferProgress` (`GPS_READWRITE = 0x1002`).
     pub fn set_transfer_progress(path: &Path, completed: u64, total: u64) -> CfResult<()> {
         let init_fn = load_init_propvar_u64_vector()?;
-        let wide_path = str_to_wide_null(&path.to_string_lossy());
+        let wide_path = str_to_wide_null(&to_win32_path_string(path));
 
         let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let need_uninit = com_hr.is_ok();
@@ -325,8 +329,11 @@ pub type SleepFn = Box<dyn FnMut(Duration) + Send>;
 pub struct DemandWriter {
     ring: RingBuffer,
     chunk_buf: Vec<u8>,
+    max_flush_bytes: usize,
     sink: Box<dyn TransferSink>,
     progress: Option<Box<dyn ProgressReporter>>,
+    progress_interval: Duration,
+    last_progress_at: Option<Instant>,
     cancel_token: Arc<AtomicBool>,
     bytes_written: Arc<AtomicU64>,
     total_size: u64,
@@ -349,7 +356,10 @@ impl DemandWriter {
     ) -> CfResult<Self> {
         let sink = CfTransferSink::new(cldapi, connection_key, transfer_key, request_key);
         let progress = progress_path.map(|p| Box::new(ShellProgressReporter::new(p)) as Box<dyn ProgressReporter>);
-        Self::with_sink(Box::new(sink), progress, total_size, 0)
+        let mut writer = Self::with_sink(Box::new(sink), progress, total_size, 0)?;
+        writer.set_max_flush_bytes(DEMAND_WRITER_DEFAULT_MAX_FLUSH_BYTES);
+        writer.progress_interval = Duration::from_millis(200);
+        Ok(writer)
     }
 
     /// Creates a [`DemandWriter`] with a custom [`TransferSink`] and [`ProgressReporter`].
@@ -363,8 +373,11 @@ impl DemandWriter {
         Ok(Self {
             ring: RingBuffer::with_capacity(DEMAND_WRITER_RING_BYTES),
             chunk_buf: vec![0u8; DEMAND_WRITER_FLUSH_BYTES],
+            max_flush_bytes: DEMAND_WRITER_FLUSH_BYTES,
             sink,
             progress,
+            progress_interval: Duration::ZERO,
+            last_progress_at: None,
             cancel_token: Arc::new(AtomicBool::new(false)),
             bytes_written: Arc::new(AtomicU64::new(0)),
             total_size,
@@ -372,6 +385,17 @@ impl DemandWriter {
             finished: false,
             sleeper: Box::new(std::thread::sleep),
         })
+    }
+
+    /// Configures maximum aligned flush chunk size per `CfExecute` call (clamped to 4 KiB..1 MiB).
+    pub fn set_max_flush_bytes(&mut self, bytes: usize) {
+        let aligned = (bytes.clamp(DEMAND_WRITER_FLUSH_BYTES, DEMAND_WRITER_RING_BYTES)
+            / DEMAND_WRITER_FLUSH_BYTES)
+            * DEMAND_WRITER_FLUSH_BYTES;
+        self.max_flush_bytes = aligned;
+        if self.chunk_buf.len() < aligned {
+            self.chunk_buf.resize(aligned, 0);
+        }
     }
 
     /// Replaces the backoff sleep function (for deterministic unit tests).
@@ -439,13 +463,21 @@ impl DemandWriter {
         Ok(())
     }
 
-    /// Flushes all full 4 KiB (`0x1000`) chunks currently queued in the ring buffer.
+    /// Flushes all full 4 KiB-aligned (`0x1000`) chunks currently queued in the ring buffer,
+    /// batching up to `max_flush_bytes` per `CfExecute` syscall without allocating.
     pub fn flush_rb(&mut self) -> CfResult<()> {
         while self.ring.len() >= DEMAND_WRITER_FLUSH_BYTES {
-            let n = self.ring.pop_into(&mut self.chunk_buf[..DEMAND_WRITER_FLUSH_BYTES]);
-            debug_assert_eq!(n, DEMAND_WRITER_FLUSH_BYTES);
-            let chunk = self.chunk_buf[..n].to_vec();
-            self.do_write(&chunk, 0)?;
+            let aligned = (self.ring.len() / DEMAND_WRITER_FLUSH_BYTES) * DEMAND_WRITER_FLUSH_BYTES;
+            let to_flush = aligned.min(self.max_flush_bytes);
+            let mut buf = std::mem::take(&mut self.chunk_buf);
+            if buf.len() < to_flush {
+                buf.resize(to_flush, 0);
+            }
+            let n = self.ring.pop_into(&mut buf[..to_flush]);
+            debug_assert_eq!(n, to_flush);
+            let res = self.do_write(&buf[..n], 0);
+            self.chunk_buf = buf;
+            res?;
         }
         Ok(())
     }
@@ -503,7 +535,16 @@ impl DemandWriter {
                         + data.len() as u64;
                     if let Some(ref reporter) = self.progress {
                         if self.total_size > 0 {
-                            let _ = reporter.report_progress(new_total.min(self.total_size), self.total_size);
+                            let due = self.progress_interval.is_zero()
+                                || new_total >= self.total_size
+                                || self.last_progress_at.is_none_or(|prev| {
+                                    prev.elapsed() >= self.progress_interval
+                                });
+                            if due {
+                                self.last_progress_at = Some(Instant::now());
+                                let _ = reporter
+                                    .report_progress(new_total.min(self.total_size), self.total_size);
+                            }
                         }
                     }
                     return Ok(());

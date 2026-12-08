@@ -255,7 +255,6 @@ unsafe extern "system" fn cb_fetch_data(
 
         let raw_normalized = pcwstr_to_string(info.NormalizedPath);
         let normalized_path = resolve_full_path_string(info, &raw_normalized);
-        let full_path = PathBuf::from(&normalized_path);
         let (file_identity, parsed_identity) = extract_identity(info);
         let fetch = params.Anonymous.FetchData;
 
@@ -294,7 +293,7 @@ unsafe extern "system" fn cb_fetch_data(
             info.TransferKey,
             info.RequestKey,
             total_size,
-            Some(full_path),
+            None,
         ) else {
             return;
         };

@@ -40,9 +40,9 @@ use crate::scheduler::{
 use crate::store::{now_millis, now_secs, BaseVersionRecord, FileNodeRecord, Store};
 use crate::sync_client::{BandwidthControl, SyncClient, SyncClientConfig};
 use crate::transfer::{
-    delete_remote, download_to_file, ensure_remote_dir_chain, hydrate_to_sink, rename_remote,
-    travel_tree_flat, upload_file, upload_file_with_progress, DownloadOptions, DownloadOutcome,
-    UploadOptions, UploadOutcome,
+    delete_remote, download_to_file, ensure_remote_dir_chain, hydrate_response_to_sink,
+    rename_remote, travel_tree_flat, upload_file, upload_file_with_progress, DownloadOptions,
+    DownloadOutcome, UploadOptions, UploadOutcome,
 };
 use crate::watcher::{EchoSuppressor, FsWatcher, FsWatcherConfig, LocalFsEvent};
 
@@ -1123,7 +1123,7 @@ impl SyncEngine {
     // -----------------------------------------------------------------------
 
     /// Handles `CF_CALLBACK_TYPE_FETCH_DATA` (`04` §3.2 & §4.2): deduplicates via [`PathTaskState`],
-    /// downloads from NAS through [`hydrate_to_sink`], and marks the placeholder hydrated + in-sync.
+    /// downloads from NAS through [`hydrate_response_to_sink`], and marks the placeholder hydrated + in-sync.
     pub async fn on_cf_fetch_data(
         &self,
         task_id: i64,
@@ -1181,16 +1181,45 @@ impl SyncEngine {
         );
 
         let remote_path = join_remote_path(&task.nas_path, &rel_path);
-        let res = hydrate_to_sink(
-            &client,
-            &remote_path,
-            expected_size,
-            base_ver,
-            start_offset,
-            sink,
-            Some(&*progress_cb),
-        )
-        .await;
+        let range_start = (start_offset > 0).then_some(start_offset);
+        let stream_res = match client
+            .download_stream(&remote_path, expected_size, base_ver, range_start)
+            .await
+        {
+            Err(e) if e.is_auth_expired() => {
+                tracing::info!(
+                    task_id,
+                    nas_acc_id = task.nas_acc_id,
+                    rel_path = %rel_path,
+                    "hydration download auth expired; refreshing account token"
+                );
+                if self.refresh_account_token(task.nas_acc_id).await.is_ok() {
+                    client
+                        .download_stream(&remote_path, expected_size, base_ver, range_start)
+                        .await
+                } else {
+                    Err(e)
+                }
+            }
+            other => other,
+        };
+        let res = match stream_res {
+            Ok(stream_resp) => {
+                hydrate_response_to_sink(
+                    &client,
+                    stream_resp,
+                    expected_size,
+                    start_offset,
+                    sink,
+                    Some(&*progress_cb),
+                )
+                .await
+            }
+            Err(e) => {
+                let _ = sink.abort(&e.to_string()).await;
+                Err(e)
+            }
+        };
         progress_guard.finish().await;
 
         match res {
@@ -3239,6 +3268,7 @@ async fn upsert_extended_transfer(
 }
 
 const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(120);
+const SHELL_CF_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct ThrottleState {
@@ -3252,6 +3282,7 @@ type ProgressTxSlot = Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<(u64, u6
 struct ThrottledProgressGuard {
     tx_slot: ProgressTxSlot,
     handle: Option<JoinHandle<()>>,
+    cf_handle: Option<JoinHandle<()>>,
 }
 
 impl ThrottledProgressGuard {
@@ -3261,6 +3292,9 @@ impl ThrottledProgressGuard {
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.await;
+        }
+        if let Some(cf_handle) = self.cf_handle.take() {
+            let _ = cf_handle.await;
         }
     }
 }
@@ -3280,6 +3314,34 @@ fn make_throttled_progress_cb(
 ) -> (Arc<dyn Fn(u64, u64) + Send + Sync>, ThrottledProgressGuard) {
     let (tx, mut rx) = mpsc::unbounded_channel::<(u64, u64)>();
     let tx_slot = Arc::new(std::sync::Mutex::new(Some(tx)));
+
+    let (cf_tx_opt, cf_handle) = if meta.update_cf_progress {
+        let (cf_tx, mut cf_rx) = watch::channel::<Option<(u64, u64)>>(None);
+        let cf_path = meta.local_path.clone();
+        let cf_task = tokio::spawn(async move {
+            let mut last_cf_update: Option<Instant> = None;
+            while cf_rx.changed().await.is_ok() {
+                let Some((completed, total)) = *cf_rx.borrow_and_update() else {
+                    continue;
+                };
+                let is_complete =
+                    (total > 0 && completed >= total) || (total == 0 && completed == 0);
+                let due = is_complete
+                    || last_cf_update
+                        .is_none_or(|prev| prev.elapsed() >= SHELL_CF_PROGRESS_INTERVAL);
+                if due {
+                    last_cf_update = Some(Instant::now());
+                    let _ = cf_hook
+                        .update_transfer_progress(&cf_path, completed, total.max(completed))
+                        .await;
+                }
+            }
+        });
+        (Some(cf_tx), Some(cf_task))
+    } else {
+        (None, None)
+    };
+
     let handle = tokio::spawn(async move {
         while let Some((completed, total)) = rx.recv().await {
             let effective_total = if total > 0 { total } else { meta.expected_size };
@@ -3289,10 +3351,8 @@ fn make_throttled_progress_cb(
                 (completed as f64 / effective_total as f64).clamp(0.0, 1.0)
             };
             upsert_extended_transfer(&status, &meta, effective_total, Some(progress), 2, 0).await;
-            if meta.update_cf_progress {
-                let _ = cf_hook
-                    .update_transfer_progress(&meta.local_path, completed, total.max(completed))
-                    .await;
+            if let Some(ref cf_tx) = cf_tx_opt {
+                let _ = cf_tx.send(Some((completed, total)));
             }
         }
     });
@@ -3339,6 +3399,7 @@ fn make_throttled_progress_cb(
         ThrottledProgressGuard {
             tx_slot,
             handle: Some(handle),
+            cf_handle,
         },
     )
 }

@@ -31,9 +31,10 @@ pub use hydration::{
 pub use pipe_server::{dispatch_request, send_pipe_request, PipeServer, PipeServerConfig};
 pub use placeholder::{
     convert_to_placeholder, create_placeholders, dehydrate_placeholder, filetime_to_i64,
-    get_placeholder_info, is_placeholder, mark_placeholder_in_sync, menu_cfapi_action,
-    read_placeholder_identity, revert_placeholder, sync_placeholder_state, PlaceholderCreateSpec,
-    UPDATE_FLAGS_DEHYDRATE, UPDATE_FLAGS_MARK_IN_SYNC_PARTIAL,
+    get_placeholder_info, hydrate_placeholder, is_placeholder, mark_placeholder_in_sync,
+    menu_cfapi_action, read_placeholder_identity, revert_placeholder, sync_placeholder_state,
+    to_win32_path_string, PlaceholderCreateSpec, UPDATE_FLAGS_DEHYDRATE,
+    UPDATE_FLAGS_MARK_IN_SYNC_PARTIAL,
 };
 pub use registrar::{
     build_cf_sync_registration, fn_sync_provider_guid, provider_id_string, register_sync_root,

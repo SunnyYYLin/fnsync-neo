@@ -1382,7 +1382,9 @@ impl SyncEngine {
 
             match command {
                 MenuCommand::Download => {
-                    if let Ok(client) = self.require_sync_client(task.id).await {
+                    if task.open_cloud != 0 && !self.cf_hook.is_isolated() {
+                        spawn_menu_hydrate_task(Arc::clone(&self.cf_hook), task.id, path.to_path_buf());
+                    } else if let Ok(client) = self.require_sync_client(task.id).await {
                         let remote_path = join_remote_path(&task.nas_path, &rel_path);
                         self.suppress_runtime_echo(task.id, &rel_path).await;
                         let _ = download_to_file(
@@ -1416,17 +1418,31 @@ impl SyncEngine {
                         .set_pin_state(path, CfPinAction::Unspecified, recurse)
                         .await?;
                     if path.is_file() {
+                        self.suppress_runtime_echo(task.id, &rel_path).await;
                         self.cf_hook.dehydrate_placeholder(path).await?;
-                    }
-                    if let Some(node) = self.store.get_node_by_rel_path(task.id, &rel_path)? {
-                        self.store.update_node_cf_state(
-                            task.id,
-                            &node.node.id,
-                            CfPinState::Unspecified as i32,
-                            CfInSyncState::InSync as i32,
-                            false,
-                            0,
-                        )?;
+                        if let Some(node) = self.store.get_node_by_rel_path(task.id, &rel_path)? {
+                            self.store.update_node_cf_state(
+                                task.id,
+                                &node.node.id,
+                                CfPinState::Unspecified as i32,
+                                CfInSyncState::InSync as i32,
+                                false,
+                                0,
+                            )?;
+                        }
+                    } else if recurse && task.open_cloud != 0 && !self.cf_hook.is_isolated() {
+                        let echo = self
+                            .runtimes
+                            .read()
+                            .await
+                            .get(&task.id)
+                            .and_then(|rt| rt.try_lock().ok().and_then(|g| g.echo.clone()));
+                        spawn_menu_dehydrate_dir_task(
+                            Arc::clone(&self.cf_hook),
+                            echo,
+                            task.clone(),
+                            path.to_path_buf(),
+                        );
                     }
                 }
                 MenuCommand::AlwaysStayLocal => {
@@ -1443,6 +1459,9 @@ impl SyncEngine {
                             node.hydrated,
                             0,
                         )?;
+                    }
+                    if task.open_cloud != 0 && !self.cf_hook.is_isolated() {
+                        spawn_menu_hydrate_task(Arc::clone(&self.cf_hook), task.id, path.to_path_buf());
                     }
                 }
                 MenuCommand::CancelAlwaysStayLocal => {
@@ -2077,6 +2096,14 @@ async fn handle_local_event(ctx: &TaskExecCtx, pc_root: &Path, ev: LocalFsEvent)
             }
             let local_meta = read_local_meta(&full_path, cf_hook).await?;
             if local_meta.is_dehydrated_placeholder {
+                if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                    if let Err(e) =
+                        reconcile_placeholder_pin_state(cf_hook, echo, task.id, &rel_path, &full_path)
+                            .await
+                    {
+                        tracing::warn!(task_id = task.id, rel_path = %rel_path, error = %e, "reconcile_placeholder_pin_state on modify non-fatal");
+                    }
+                }
                 return Ok(());
             }
             let base = store.get_base_version(&task.pc_path, &task.nas_path, &rel_path)?;
@@ -2086,6 +2113,13 @@ async fn handle_local_event(ctx: &TaskExecCtx, pc_root: &Path, ev: LocalFsEvent)
                 {
                     if task.open_cloud != 0 && !cf_hook.is_isolated() {
                         ensure_local_in_sync(cf_hook, echo, task.id, &rel_path, &full_path).await?;
+                        if let Err(e) = reconcile_placeholder_pin_state(
+                            cf_hook, echo, task.id, &rel_path, &full_path,
+                        )
+                        .await
+                        {
+                            tracing::warn!(task_id = task.id, rel_path = %rel_path, error = %e, "reconcile_placeholder_pin_state on unchanged modify non-fatal");
+                        }
                     }
                     return Ok(());
                 }
@@ -2250,8 +2284,8 @@ async fn handle_nas_event_batch(
                         .create_placeholder(PlaceholderCreateRequest {
                             task_id: task.id,
                             sync_root: pc_root.clone(),
-                            rel_path: rel,
-                            local_path,
+                            rel_path: rel.clone(),
+                            local_path: local_path.clone(),
                             node_id,
                             node_type: NodeType::File,
                             file_size: c.file_size.unwrap_or(0),
@@ -2260,6 +2294,12 @@ async fn handle_nas_event_batch(
                             mark_in_sync: true,
                         })
                         .await?;
+                    if let Err(e) =
+                        reconcile_placeholder_pin_state(cf_hook, echo, task.id, &rel, &local_path)
+                            .await
+                    {
+                        tracing::warn!(task_id = task.id, rel_path = %rel, error = %e, "reconcile_placeholder_pin_state after NAS create non-fatal");
+                    }
                 } else {
                     let rem = RemoteEntryMeta {
                         is_dir: false,
@@ -2411,6 +2451,153 @@ async fn ensure_local_in_sync(
     Ok(())
 }
 
+fn collect_files_under(path: &Path) -> Vec<PathBuf> {
+    if path.is_file() {
+        return vec![path.to_path_buf()];
+    }
+    if !path.is_dir() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(p);
+            } else {
+                files.push(p);
+            }
+        }
+    }
+    files
+}
+
+fn spawn_menu_hydrate_task(cf_hook: Arc<dyn CloudFilesHook>, task_id: i64, target_path: PathBuf) {
+    tokio::spawn(async move {
+        let is_dir = target_path.is_dir();
+        let files = tokio::task::spawn_blocking({
+            let tp = target_path.clone();
+            move || collect_files_under(&tp)
+        })
+        .await
+        .unwrap_or_default();
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut set = tokio::task::JoinSet::new();
+        for file_path in files {
+            let permit = match Arc::clone(&sem).acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            let hook = Arc::clone(&cf_hook);
+            set.spawn(async move {
+                let _permit = permit;
+                if let Ok(Some(ph)) = hook.get_placeholder_state(&file_path).await {
+                    if ph.is_placeholder && !ph.hydrated {
+                        if let Err(e) = hook.hydrate_placeholder(&file_path).await {
+                            tracing::warn!(
+                                task_id,
+                                path = %file_path.display(),
+                                error = %e,
+                                "background menu hydrate failed"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+        while set.join_next().await.is_some() {}
+        let _ = cf_hook.notify_shell_update(&target_path, is_dir).await;
+    });
+}
+
+fn spawn_menu_dehydrate_dir_task(
+    cf_hook: Arc<dyn CloudFilesHook>,
+    echo: Option<EchoSuppressor>,
+    task: Task,
+    target_path: PathBuf,
+) {
+    tokio::spawn(async move {
+        let files = tokio::task::spawn_blocking({
+            let tp = target_path.clone();
+            move || collect_files_under(&tp)
+        })
+        .await
+        .unwrap_or_default();
+
+        for file_path in files {
+            if let Some(ref e) = echo {
+                if let Ok(rel) = to_task_rel_path(&task, &file_path) {
+                    e.suppress(&rel);
+                }
+            }
+            if let Ok(Some(ph)) = cf_hook.get_placeholder_state(&file_path).await {
+                if ph.is_placeholder && ph.hydrated {
+                    if let Err(e) = cf_hook.dehydrate_placeholder(&file_path).await {
+                        tracing::warn!(
+                            task_id = task.id,
+                            path = %file_path.display(),
+                            error = %e,
+                            "background menu dehydrate failed"
+                        );
+                    }
+                }
+            }
+        }
+        let _ = cf_hook.notify_shell_update(&target_path, true).await;
+    });
+}
+
+async fn reconcile_placeholder_pin_state(
+    cf_hook: &Arc<dyn CloudFilesHook>,
+    echo: &EchoSuppressor,
+    task_id: i64,
+    rel_path: &str,
+    local_path: &Path,
+) -> CoreResult<()> {
+    if cf_hook.is_isolated()
+        || std::fs::symlink_metadata(local_path).is_err_and(|_| true)
+        || std::fs::symlink_metadata(local_path).is_ok_and(|m| m.is_dir())
+    {
+        return Ok(());
+    }
+    let Some(ph) = cf_hook.get_placeholder_state(local_path).await? else {
+        return Ok(());
+    };
+    if !ph.is_placeholder {
+        return Ok(());
+    }
+    match (ph.pin_state, ph.hydrated) {
+        (CfPinState::Pinned, false) => {
+            tracing::debug!(task_id, rel_path = %rel_path, "hydrating pinned dehydrated placeholder");
+            cf_hook.hydrate_placeholder(local_path).await?;
+        }
+        (CfPinState::Unpinned, true) => {
+            tracing::debug!(task_id, rel_path = %rel_path, "dehydrating unpinned hydrated placeholder");
+            echo.suppress(rel_path);
+            cf_hook
+                .set_pin_state(local_path, CfPinAction::Unspecified, false)
+                .await?;
+            cf_hook.dehydrate_placeholder(local_path).await?;
+        }
+        (CfPinState::Unpinned, false) => {
+            echo.suppress(rel_path);
+            cf_hook
+                .set_pin_state(local_path, CfPinAction::Unspecified, false)
+                .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 async fn execute_three_way_action(
     ctx: &TaskExecCtx,
     rel_path: &str,
@@ -2432,6 +2619,20 @@ async fn execute_three_way_action(
         ThreeWayAction::Noop => {
             if task.open_cloud != 0 && !cf_hook.is_isolated() && local_meta.is_some() {
                 ensure_local_in_sync(cf_hook, echo, task.id, rel_path, &local_path).await?;
+                if local_meta.is_some_and(|m| !m.is_dir) {
+                    if let Err(e) = reconcile_placeholder_pin_state(
+                        cf_hook, echo, task.id, rel_path, &local_path,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            task_id = task.id,
+                            rel_path = %rel_path,
+                            error = %e,
+                            "reconcile_placeholder_pin_state non-fatal"
+                        );
+                    }
+                }
             }
             if base.is_none() {
                 if let (Some(lm), Some(rm)) = (local_meta, remote_meta) {
@@ -2504,7 +2705,7 @@ async fn execute_three_way_action(
                             task_id: task.id,
                             sync_root: pc_root,
                             rel_path: rel_path.to_string(),
-                            local_path,
+                            local_path: local_path.clone(),
                             node_id,
                             node_type: NodeType::File,
                             file_size: rm.size,
@@ -2513,6 +2714,18 @@ async fn execute_three_way_action(
                             mark_in_sync: true,
                         })
                         .await?;
+                    if let Err(e) = reconcile_placeholder_pin_state(
+                        cf_hook, echo, task.id, rel_path, &local_path,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            task_id = task.id,
+                            rel_path = %rel_path,
+                            error = %e,
+                            "reconcile_placeholder_pin_state after placeholder download non-fatal"
+                        );
+                    }
                     let server_version = rm.version.unwrap_or(if rm.mtime_secs > 0 {
                         rm.mtime_secs as i64
                     } else {
@@ -3878,5 +4091,100 @@ mod tests {
         engine.shutdown().await.unwrap();
         let err = engine.start_task(task_id).await.unwrap_err();
         assert!(matches!(err, CoreError::Cancelled(_)));
+    }
+
+    #[tokio::test]
+    async fn reconcile_placeholder_pin_state_hydrates_pinned_and_dehydrates_unpinned() {
+        use std::sync::Mutex;
+        use crate::hooks::PlaceholderState;
+
+        struct PinMockHook {
+            state: Mutex<PlaceholderState>,
+            ops: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CloudFilesHook for PinMockHook {
+            async fn register_sync_root(&self, _task: &Task) -> CoreResult<bool> {
+                Ok(false)
+            }
+            async fn unregister_sync_root(&self, _task: &Task) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn connect_sync_root(&self, _task: &Task) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn disconnect_sync_root(&self, _task_id: i64) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn create_placeholder(&self, _req: PlaceholderCreateRequest) -> CoreResult<Option<u64>> {
+                Ok(None)
+            }
+            async fn update_placeholder(&self, _req: PlaceholderUpdateRequest) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn mark_in_sync(&self, _path: &Path) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn set_pin_state(&self, _path: &Path, action: CfPinAction, _recurse: bool) -> CoreResult<()> {
+                self.state.lock().unwrap().pin_state = action.to_pin_state();
+                self.ops.lock().unwrap().push(format!("pin:{action:?}"));
+                Ok(())
+            }
+            async fn dehydrate_placeholder(&self, _path: &Path) -> CoreResult<()> {
+                self.state.lock().unwrap().hydrated = false;
+                self.ops.lock().unwrap().push("dehydrate".into());
+                Ok(())
+            }
+            async fn hydrate_placeholder(&self, _path: &Path) -> CoreResult<()> {
+                self.state.lock().unwrap().hydrated = true;
+                self.ops.lock().unwrap().push("hydrate".into());
+                Ok(())
+            }
+            async fn get_placeholder_state(&self, _path: &Path) -> CoreResult<Option<PlaceholderState>> {
+                Ok(Some(self.state.lock().unwrap().clone()))
+            }
+            async fn notify_shell_update(&self, _path: &Path, _is_dir: bool) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn update_transfer_progress(&self, _path: &Path, _c: u64, _t: u64) -> CoreResult<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("ConnectWiFi.ps1");
+        std::fs::write(&file_path, b"content").unwrap();
+
+        let hook = Arc::new(PinMockHook {
+            state: Mutex::new(PlaceholderState {
+                is_placeholder: true,
+                identity: None,
+                pin_state: CfPinState::Pinned,
+                in_sync_state: CfInSyncState::InSync,
+                hydrated: false,
+                file_index: Some(1),
+            }),
+            ops: Mutex::new(Vec::new()),
+        });
+        let cf_hook: Arc<dyn CloudFilesHook> = hook.clone();
+        let echo = EchoSuppressor::new(Duration::from_secs(2));
+
+        reconcile_placeholder_pin_state(&cf_hook, &echo, 6, "Profiles/ConnectWiFi.ps1", &file_path)
+            .await
+            .unwrap();
+        assert!(hook.state.lock().unwrap().hydrated);
+        assert_eq!(hook.ops.lock().unwrap().as_slice(), &["hydrate"]);
+
+        hook.state.lock().unwrap().pin_state = CfPinState::Unpinned;
+        reconcile_placeholder_pin_state(&cf_hook, &echo, 6, "Profiles/ConnectWiFi.ps1", &file_path)
+            .await
+            .unwrap();
+        assert!(!hook.state.lock().unwrap().hydrated);
+        assert_eq!(hook.state.lock().unwrap().pin_state, CfPinState::Unspecified);
+        assert_eq!(
+            hook.ops.lock().unwrap().as_slice(),
+            &["hydrate", "pin:Unspecified", "dehydrate"]
+        );
     }
 }

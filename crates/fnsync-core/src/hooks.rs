@@ -166,6 +166,9 @@ pub trait CloudFilesHook: Send + Sync {
     /// Dehydrates a hydrated placeholder (`free_space`).
     async fn dehydrate_placeholder(&self, path: &Path) -> CoreResult<()>;
 
+    /// Synchronously hydrates a dehydrated placeholder from offset 0 to EOF.
+    async fn hydrate_placeholder(&self, path: &Path) -> CoreResult<()>;
+
     /// Inspects current CFAPI placeholder state and `PlaceholderIdentity`.
     async fn get_placeholder_state(&self, path: &Path) -> CoreResult<Option<PlaceholderState>>;
 
@@ -225,6 +228,10 @@ impl CloudFilesHook for NoopCloudFilesHook {
     }
 
     async fn dehydrate_placeholder(&self, _path: &Path) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn hydrate_placeholder(&self, _path: &Path) -> CoreResult<()> {
         Ok(())
     }
 

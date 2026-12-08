@@ -145,6 +145,14 @@ type FnCfUpdateSyncProviderStatus = unsafe extern "system" fn(
     provider_status: CF_SYNC_PROVIDER_STATUS,
 ) -> HRESULT;
 
+type FnCfHydratePlaceholder = unsafe extern "system" fn(
+    file_handle: HANDLE,
+    starting_offset: i64,
+    length: i64,
+    hydrate_flags: u32,
+    overlapped: *mut OVERLAPPED,
+) -> HRESULT;
+
 type FnRtlGetVersion = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
 
 /// Queries the real Windows OS `(major, minor, build)` via `ntdll!RtlGetVersion`.
@@ -207,6 +215,7 @@ pub struct CldApi {
     cf_set_in_sync_state: FnCfSetInSyncState,
     cf_set_pin_state: FnCfSetPinState,
     cf_update_sync_provider_status: FnCfUpdateSyncProviderStatus,
+    cf_hydrate_placeholder: FnCfHydratePlaceholder,
 }
 
 // Function pointers and HMODULE are process-global and thread-safe to share across threads.
@@ -288,6 +297,11 @@ impl CldApi {
                 module,
                 b"CfUpdateSyncProviderStatus\0",
                 "CfUpdateSyncProviderStatus",
+            )?,
+            cf_hydrate_placeholder: resolve_symbol(
+                module,
+                b"CfHydratePlaceholder\0",
+                "CfHydratePlaceholder",
             )?,
         })
     }
@@ -606,6 +620,28 @@ impl CldApi {
         let hr = unsafe { (self.cf_update_sync_provider_status)(connection_key, status) };
         if hr.is_err() {
             return Err(CfError::from_hresult("CfUpdateSyncProviderStatus", hr));
+        }
+        Ok(())
+    }
+
+    /// Hydrates a placeholder range via `CfHydratePlaceholder` (`length = -1` hydrates to EOF).
+    pub fn hydrate_placeholder(
+        &self,
+        file_handle: HANDLE,
+        starting_offset: i64,
+        length: i64,
+    ) -> CfResult<()> {
+        let hr = unsafe {
+            (self.cf_hydrate_placeholder)(
+                file_handle,
+                starting_offset,
+                length,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if hr.is_err() {
+            return Err(CfError::from_hresult("CfHydratePlaceholder", hr));
         }
         Ok(())
     }

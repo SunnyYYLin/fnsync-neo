@@ -1409,9 +1409,18 @@ impl CloudFilesHook for MockCloudFilesHook {
         }
         Ok(())
     }
-    async fn set_pin_state(&self, path: &Path, action: CfPinAction, _recurse: bool) -> CoreResult<()> {
-        if let Some(st) = self.states.lock().unwrap().get_mut(path) {
-            st.pin_state = action.to_pin_state();
+    async fn set_pin_state(&self, path: &Path, action: CfPinAction, recurse: bool) -> CoreResult<()> {
+        {
+            let mut guard = self.states.lock().unwrap();
+            if recurse {
+                for (p, st) in guard.iter_mut() {
+                    if p == path || p.starts_with(path) {
+                        st.pin_state = action.to_pin_state();
+                    }
+                }
+            } else if let Some(st) = guard.get_mut(path) {
+                st.pin_state = action.to_pin_state();
+            }
         }
         self.actions.lock().unwrap().push(format!("pin:{action:?}"));
         Ok(())
@@ -1421,6 +1430,17 @@ impl CloudFilesHook for MockCloudFilesHook {
             st.hydrated = false;
         }
         self.actions.lock().unwrap().push("dehydrate".into());
+        Ok(())
+    }
+    async fn hydrate_placeholder(&self, path: &Path) -> CoreResult<()> {
+        if let Some(st) = self.states.lock().unwrap().get_mut(path) {
+            st.hydrated = true;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.actions.lock().unwrap().push(format!("hydrate:{name}"));
         Ok(())
     }
     async fn get_placeholder_state(&self, path: &Path) -> CoreResult<Option<PlaceholderState>> {
@@ -1725,5 +1745,187 @@ async fn already_registered_sync_root_preserves_base_versions() {
     let action = three_way_diff(preserved_base.as_ref(), None, Some(&remote), SyncMode::Bisynchronous, false);
     assert_eq!(action, ThreeWayAction::DeleteRemote);
 
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pinned_dehydrated_placeholder_hydrates_on_modify_and_menu() {
+    let dir = TempDir::new().unwrap();
+    let sync_root = dir.path().join("OnlineDocs");
+    let profiles_dir = sync_root.join("Profiles");
+    let nested_dir = profiles_dir.join("nested");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    let file_a = profiles_dir.join("a.ps1");
+    let file_b = nested_dir.join("b.txt");
+    std::fs::write(&file_a, b"placeholder-a").unwrap();
+    std::fs::write(&file_b, b"placeholder-b").unwrap();
+
+    let store = Store::open_in_memory().unwrap();
+    let acc_id = store.insert_nas_account(&default_nas_account()).unwrap();
+    let task_id = store
+        .create_task(&default_task_create(
+            acc_id,
+            &sync_root.to_string_lossy(),
+            "/vol2/1000/sync/Documents",
+            true,
+        ))
+        .unwrap();
+
+    let hook = Arc::new(MockCloudFilesHook::new());
+    for (idx, (rel, path)) in [
+        ("Profiles/a.ps1", file_a.clone()),
+        ("Profiles/nested/b.txt", file_b.clone()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        hook.create_placeholder(PlaceholderCreateRequest {
+            task_id,
+            sync_root: sync_root.clone(),
+            rel_path: rel.into(),
+            local_path: path,
+            node_id: format!("node-{idx}"),
+            node_type: NodeType::File,
+            file_size: 13,
+            created_at_secs: 1,
+            modified_at_secs: 1,
+            mark_in_sync: true,
+        })
+        .await
+        .unwrap();
+    }
+
+    let engine = SyncEngine::new(store.clone(), hook.clone(), SyncEngineConfig::default());
+    let dir_str = profiles_dir.to_string_lossy().into_owned();
+    engine
+        .invoke_menu_command(MenuCommand::AlwaysStayLocal, std::slice::from_ref(&dir_str))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let a_ok = hook
+            .get_placeholder_state(&file_a)
+            .await
+            .unwrap()
+            .is_some_and(|s| s.hydrated && s.pin_state == CfPinState::Pinned);
+        let b_ok = hook
+            .get_placeholder_state(&file_b)
+            .await
+            .unwrap()
+            .is_some_and(|s| s.hydrated && s.pin_state == CfPinState::Pinned);
+        if a_ok && b_ok {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for AlwaysStayLocal directory hydration"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let actions = hook.actions.lock().unwrap().clone();
+    assert!(actions.iter().any(|a| a == "hydrate:a.ps1"));
+    assert!(actions.iter().any(|a| a == "hydrate:b.txt"));
+    let logs = store
+        .query_logs(&GetLogsParams {
+            page: 1,
+            page_size: Some(20),
+            start_time: String::new(),
+            end_time: String::new(),
+            keyword: String::new(),
+            action_code: None,
+            is_dir: None,
+            task_id: Some(task_id),
+            status: None,
+        })
+        .unwrap();
+    assert_eq!(logs.total, 0);
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unpinned_hydrated_placeholder_dehydrates_on_free_space_dir() {
+    let dir = TempDir::new().unwrap();
+    let sync_root = dir.path().join("OnlineDocs");
+    let profiles_dir = sync_root.join("Profiles");
+    let nested_dir = profiles_dir.join("nested");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    let file_a = profiles_dir.join("a.ps1");
+    let file_b = nested_dir.join("b.txt");
+    std::fs::write(&file_a, b"hydrated-a").unwrap();
+    std::fs::write(&file_b, b"hydrated-b").unwrap();
+
+    let store = Store::open_in_memory().unwrap();
+    let acc_id = store.insert_nas_account(&default_nas_account()).unwrap();
+    let task_id = store
+        .create_task(&default_task_create(
+            acc_id,
+            &sync_root.to_string_lossy(),
+            "/vol2/1000/sync/Documents",
+            true,
+        ))
+        .unwrap();
+
+    let hook = Arc::new(MockCloudFilesHook::new());
+    for (idx, (rel, path)) in [
+        ("Profiles/a.ps1", file_a.clone()),
+        ("Profiles/nested/b.txt", file_b.clone()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        hook.create_placeholder(PlaceholderCreateRequest {
+            task_id,
+            sync_root: sync_root.clone(),
+            rel_path: rel.into(),
+            local_path: path.clone(),
+            node_id: format!("node-fs-{idx}"),
+            node_type: NodeType::File,
+            file_size: 10,
+            created_at_secs: 1,
+            modified_at_secs: 1,
+            mark_in_sync: true,
+        })
+        .await
+        .unwrap();
+        hook.hydrate_placeholder(&path).await.unwrap();
+        hook.set_pin_state(&path, CfPinAction::Pinned, false)
+            .await
+            .unwrap();
+    }
+
+    let engine = SyncEngine::new(store, hook.clone(), SyncEngineConfig::default());
+    let dir_str = profiles_dir.to_string_lossy().into_owned();
+    engine
+        .invoke_menu_command(MenuCommand::FreeSpace, std::slice::from_ref(&dir_str))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let a_ok = hook
+            .get_placeholder_state(&file_a)
+            .await
+            .unwrap()
+            .is_some_and(|s| !s.hydrated && s.pin_state == CfPinState::Unspecified);
+        let b_ok = hook
+            .get_placeholder_state(&file_b)
+            .await
+            .unwrap()
+            .is_some_and(|s| !s.hydrated && s.pin_state == CfPinState::Unspecified);
+        if a_ok && b_ok {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for FreeSpace directory dehydration"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let actions = hook.actions.lock().unwrap().clone();
+    assert!(actions.iter().any(|a| a == "dehydrate"));
     engine.shutdown().await.unwrap();
 }

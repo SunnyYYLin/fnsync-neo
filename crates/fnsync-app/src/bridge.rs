@@ -13,8 +13,9 @@ use fnsync_cfapi::{
     hydration::{DemandWriter, ShellProgressReporter},
     placeholder::{
         convert_to_placeholder, create_placeholders,
-        dehydrate_placeholder as cf_dehydrate_placeholder, get_placeholder_info, is_placeholder,
-        mark_placeholder_in_sync, PlaceholderCreateSpec, UPDATE_FLAGS_MARK_IN_SYNC_PARTIAL,
+        dehydrate_placeholder as cf_dehydrate_placeholder, get_placeholder_info,
+        hydrate_placeholder as cf_hydrate_placeholder, is_placeholder, mark_placeholder_in_sync,
+        to_win32_path_string, PlaceholderCreateSpec, UPDATE_FLAGS_MARK_IN_SYNC_PARTIAL,
     },
     registrar::{register_sync_root, unregister_sync_root, SyncRootConfig},
     shell_notify::{notify_update_dir, notify_update_item},
@@ -782,6 +783,20 @@ impl CloudFilesHook for CloudFilesBridge {
         .map_err(|e| CoreError::InvalidState(format!("dehydrate_placeholder join error: {e}")))?
     }
 
+    async fn hydrate_placeholder(&self, path: &Path) -> CoreResult<()> {
+        if self.isolated {
+            return Ok(());
+        }
+        let cldapi = Arc::clone(&self.cldapi);
+        let path = path.to_path_buf();
+
+        tokio::task::spawn_blocking(move || {
+            cf_hydrate_placeholder(&cldapi, &path).map_err(cf_err_to_core)
+        })
+        .await
+        .map_err(|e| CoreError::InvalidState(format!("hydrate_placeholder join error: {e}")))?
+    }
+
     async fn get_placeholder_state(&self, path: &Path) -> CoreResult<Option<PlaceholderState>> {
         let store = self.store.clone();
         let cldapi = Arc::clone(&self.cldapi);
@@ -824,7 +839,18 @@ impl CloudFilesHook for CloudFilesBridge {
                 None
             };
 
+            #[cfg(windows)]
+            let zero_byte_hydrated = {
+                use std::os::windows::fs::MetadataExt;
+                std::fs::symlink_metadata(&path)
+                    .map(|m| !m.is_dir() && m.len() == 0 && (m.file_attributes() & 0x0040_0000) == 0)
+                    .unwrap_or(false)
+            };
+            #[cfg(not(windows))]
+            let zero_byte_hydrated = false;
+
             let hydrated = info.is_hydrated()
+                || zero_byte_hydrated
                 || db_node
                     .as_ref()
                     .is_some_and(|n| n.hydrated && n.node.file_size.unwrap_or(0) == 0);
@@ -1242,8 +1268,7 @@ impl Drop for OwnedWinHandle {
 }
 
 fn open_path_raw(path: &Path, desired_access: u32) -> CfResult<OwnedWinHandle> {
-    let wide = path
-        .to_string_lossy()
+    let wide = to_win32_path_string(path)
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>();

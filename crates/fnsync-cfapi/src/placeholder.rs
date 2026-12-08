@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use fnsync_proto::{CfInSyncState, CfPinAction, CfPinState, PlaceholderIdentity};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{FILETIME, HANDLE, MAX_PATH};
+use windows::Win32::Foundation::{FILETIME, HANDLE};
 use windows::Win32::Storage::CloudFilters::{
     CF_CONVERT_FLAGS, CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CONVERT_FLAG_NONE, CF_CREATE_FLAG_NONE,
     CF_FS_METADATA, CF_IN_SYNC_STATE, CF_PIN_STATE, CF_PLACEHOLDER_CREATE_FLAGS,
@@ -20,8 +20,8 @@ use windows::Win32::Storage::CloudFilters::{
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FindClose, FindFirstFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_WRITE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
-    WIN32_FIND_DATAW, WRITE_DAC,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, WIN32_FIND_DATAW, WRITE_DAC,
 };
 
 use crate::cldapi::{CfPlaceholderInfo, CldApi, Win32Handle};
@@ -155,8 +155,26 @@ pub const fn filetime_to_i64(ft: FILETIME) -> i64 {
     ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as i64)
 }
 
+/// Normalizes slashes and adds `\\?\` extended-length prefix for long Windows paths.
+pub fn to_win32_path_string(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('/', "\\");
+    if normalized.starts_with(r"\\?\") {
+        return normalized;
+    }
+    if normalized.encode_utf16().count() < 248 {
+        return normalized;
+    }
+    if let Some(rest) = normalized.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{rest}")
+    } else if normalized.as_bytes().get(1) == Some(&b':') {
+        format!(r"\\?\{normalized}")
+    } else {
+        normalized
+    }
+}
+
 fn open_path_handle(path: &Path, desired_access: u32) -> CfResult<Win32Handle> {
-    let wide = str_to_wide_null(&path.to_string_lossy());
+    let wide = str_to_wide_null(&to_win32_path_string(path));
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let handle = unsafe {
         CreateFileW(
@@ -320,10 +338,8 @@ pub fn read_placeholder_identity(cldapi: &CldApi, path: &Path) -> CfResult<Place
 
 /// Checks whether `path` is a CFAPI placeholder via `CfGetPlaceholderStateFromAttributeTag`.
 pub fn is_placeholder(cldapi: &CldApi, path: &Path) -> CfResult<bool> {
-    let wide = str_to_wide_null(&path.to_string_lossy());
-    if wide.len() > MAX_PATH as usize && !path.to_string_lossy().starts_with(r"\\?\") {
-        // Still allow FindFirstFileW; Windows handles extended paths if prefixed.
-    }
+    let win32_path = to_win32_path_string(path);
+    let wide = str_to_wide_null(&win32_path);
     let mut find_data = WIN32_FIND_DATAW::default();
     let find_handle = unsafe { FindFirstFileW(PCWSTR(wide.as_ptr()), &mut find_data) }
         .map_err(|e| CfError::from_windows_error("FindFirstFileW", e))?;
@@ -415,6 +431,17 @@ pub fn dehydrate_placeholder(cldapi: &CldApi, path: &Path) -> CfResult<()> {
             None,
             CF_UPDATE_FLAGS(UPDATE_FLAGS_DEHYDRATE),
         )?;
+    }
+    notify_update_item(path);
+    Ok(())
+}
+
+/// Synchronously hydrates a dehydrated CFAPI placeholder from offset `0` to EOF (`CfHydratePlaceholder`).
+pub fn hydrate_placeholder(cldapi: &CldApi, path: &Path) -> CfResult<()> {
+    {
+        let handle = open_path_handle(path, FILE_READ_DATA.0 | FILE_READ_ATTRIBUTES.0)
+            .or_else(|_| open_path_handle(path, WRITE_DAC.0))?;
+        cldapi.hydrate_placeholder(handle.raw(), 0, -1)?;
     }
     notify_update_item(path);
     Ok(())
@@ -522,5 +549,27 @@ mod tests {
 
         assert_eq!(res.unwrap(), 42);
         assert_eq!(calls.get(), 3, "should fall through all 3 access modes on attempt 0");
+    }
+
+    #[test]
+    fn to_win32_path_string_adds_extended_prefix_only_when_needed() {
+        let short = Path::new("C:/Users/Sunny/Docs/a.txt");
+        assert_eq!(to_win32_path_string(short), r"C:\Users\Sunny\Docs\a.txt");
+
+        let long_seg = "a".repeat(250);
+        let long_drive = format!(r"C:\Users\Sunny\{long_seg}\doc.pdf");
+        assert_eq!(
+            to_win32_path_string(Path::new(&long_drive)),
+            format!(r"\\?\{long_drive}")
+        );
+
+        let long_unc = format!(r"\\server\share\{long_seg}\doc.pdf");
+        assert_eq!(
+            to_win32_path_string(Path::new(&long_unc)),
+            format!(r"\\?\UNC\server\share\{long_seg}\doc.pdf")
+        );
+
+        let already = format!(r"\\?\{long_drive}");
+        assert_eq!(to_win32_path_string(Path::new(&already)), already);
     }
 }

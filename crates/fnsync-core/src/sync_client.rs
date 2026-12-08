@@ -255,8 +255,11 @@ impl SyncResponseMeta {
     }
 }
 
+/// Chunk size (`256 KiB`) used when streaming `POST /sync/genapply` uploads.
+const UPLOAD_CHUNK_SIZE: usize = 262_144;
+
 /// Parameters for `POST /sync/genapply`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Default)]
 pub struct GenApplyRequest {
     /// Remote file path relative to watch root (or full remote path per endpoint).
     pub remote_path: String,
@@ -280,6 +283,27 @@ pub struct GenApplyRequest {
     pub content_version: Option<i64>,
     /// Raw full-file or `fast_rsync` delta body.
     pub body: Bytes,
+    /// Optional progress callback `(sent_so_far, total_len)` invoked per streamed chunk.
+    pub progress_cb: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for GenApplyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenApplyRequest")
+            .field("remote_path", &self.remote_path)
+            .field("sync_base_version", &self.sync_base_version)
+            .field("checksum", &self.checksum)
+            .field("offset", &self.offset)
+            .field("fmtime_secs", &self.fmtime_secs)
+            .field("file_ct_secs", &self.file_ct_secs)
+            .field("path_generation", &self.path_generation)
+            .field("need_rsync", &self.need_rsync)
+            .field("diff_md5", &self.diff_md5)
+            .field("content_version", &self.content_version)
+            .field("body_len", &self.body.len())
+            .field("has_progress_cb", &self.progress_cb.is_some())
+            .finish()
+    }
 }
 
 /// Response from `POST /sync/gensign`.
@@ -545,18 +569,49 @@ impl SyncClient {
             extra.push((headers::X_SYNC_CONTENT_VERSION, cv.to_string()));
         }
 
-        let headers = self
+        let mut headers = self
             .build_headers(SyncRoute::GenApply, &req.remote_path, extra)
             .await?;
+        headers.insert(reqwest::header::CONTENT_LENGTH, HeaderValue::from(body_len));
 
-        self.bandwidth.upload.acquire(body_len).await;
-        self.bandwidth.meter.add_tx(body_len as u64);
+        let req_body = if body_len == 0 {
+            if let Some(ref cb) = req.progress_cb {
+                cb(0, 0);
+            }
+            reqwest::Body::from(Bytes::new())
+        } else {
+            let body = req.body;
+            let total_len = body.len() as u64;
+            let bandwidth = self.bandwidth.clone();
+            let progress_cb = req.progress_cb;
+            let stream = futures_util::stream::unfold(
+                (body, 0usize, bandwidth, progress_cb),
+                move |(body, offset, bandwidth, progress_cb)| async move {
+                    if offset >= body.len() {
+                        return None;
+                    }
+                    let end = (offset + UPLOAD_CHUNK_SIZE).min(body.len());
+                    let chunk = body.slice(offset..end);
+                    let chunk_len = chunk.len();
+                    bandwidth.upload.acquire(chunk_len).await;
+                    bandwidth.meter.add_tx(chunk_len as u64);
+                    if let Some(ref cb) = progress_cb {
+                        cb(end as u64, total_len);
+                    }
+                    Some((
+                        Ok::<Bytes, std::io::Error>(chunk),
+                        (body, end, bandwidth, progress_cb),
+                    ))
+                },
+            );
+            reqwest::Body::wrap_stream(stream)
+        };
 
         let resp = self
             .http
             .post(self.route_url(SyncRoute::GenApply))
             .headers(headers)
-            .body(req.body)
+            .body(req_body)
             .send()
             .await?;
         let status = resp.status();
@@ -901,5 +956,133 @@ mod tests {
                 ref message
             } if message == "checksum_eq=false"
         ));
+    }
+
+    #[tokio::test]
+    async fn gen_apply_streams_in_256kib_chunks_with_content_length_and_live_tx() {
+        use std::sync::atomic::AtomicUsize;
+        use fnsync_proto::event_ws::AeadCtx;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received_len = Arc::new(AtomicUsize::new(0));
+        let received_len_srv = Arc::clone(&received_len);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let header_end;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "unexpected EOF reading headers");
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("explicit Content-Length header required");
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "unexpected EOF reading body");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                received_len_srv.store(content_len, Ordering::SeqCst);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nx-version: 11\r\n\r\n";
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let session = SharedSyncSession::new(
+            Arc::new(AeadCtx::pre_ecdh()),
+            "tok",
+            ServerSettings::default_fallback(),
+            None,
+        );
+        let bw = BandwidthControl::default();
+        let client = SyncClient::new(
+            SyncClientConfig {
+                address: addr.to_string(),
+                tls: false,
+                danger_accept_invalid_certs: false,
+                watch_root: "/vol1/1000/Sync".into(),
+                conn_id: "c1".into(),
+                ops_hash: 1,
+                uid: 1000,
+                sync_mode: SyncMode::Bisynchronous,
+                session_id: None,
+                request_timeout: Duration::from_secs(5),
+            },
+            session,
+            bw.clone(),
+        )
+        .unwrap();
+
+        // 1. Multi-chunk body (600_000 bytes => 3 chunks: 262_144, 524_288, 600_000).
+        let payload = vec![0xABu8; 600_000];
+        let progress_calls = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let calls_cb = Arc::clone(&progress_calls);
+        let meta = client
+            .gen_apply(GenApplyRequest {
+                remote_path: "/vol1/1000/Sync/big.bin".into(),
+                checksum: "deadbeef".into(),
+                body: Bytes::from(payload),
+                progress_cb: Some(Arc::new(move |sent, total| {
+                    calls_cb.lock().unwrap().push((sent, total));
+                })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(meta.version, Some(11));
+        assert_eq!(received_len.load(Ordering::SeqCst), 600_000);
+        assert_eq!(
+            *progress_calls.lock().unwrap(),
+            vec![
+                (262_144, 600_000),
+                (524_288, 600_000),
+                (600_000, 600_000),
+            ]
+        );
+        assert_eq!(bw.meter.tx_total.load(Ordering::Relaxed), 600_000);
+
+        // 2. Empty body invokes progress_cb(0, 0) and transmits Content-Length: 0 cleanly.
+        let empty_calls = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let empty_cb = Arc::clone(&empty_calls);
+        let meta_empty = client
+            .gen_apply(GenApplyRequest {
+                remote_path: "/vol1/1000/Sync/empty.txt".into(),
+                checksum: "d41d8cd98f00b204e9800998ecf8427e".into(),
+                body: Bytes::new(),
+                progress_cb: Some(Arc::new(move |sent, total| {
+                    empty_cb.lock().unwrap().push((sent, total));
+                })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(meta_empty.version, Some(11));
+        assert_eq!(received_len.load(Ordering::SeqCst), 0);
+        assert_eq!(*empty_calls.lock().unwrap(), vec![(0, 0)]);
+        assert_eq!(bw.meter.tx_total.load(Ordering::Relaxed), 600_000);
+
+        srv.await.unwrap();
     }
 }

@@ -452,12 +452,23 @@
       es.addEventListener("global_status", (ev) => {
         const payload = safeParseJson(ev.data);
         if (!payload) return;
-        state.status = { ...(state.status || {}), ...payload };
+        const prev = state.status || {};
+        state.status = {
+          ...prev,
+          ...payload,
+          traffic: payload.traffic
+            ? { ...(prev.traffic || { tx: 0, rx: 0 }), ...payload.traffic }
+            : (prev.traffic || { tx: 0, rx: 0 })
+        };
+        if (Array.isArray(payload.extended_logs)) {
+          state.extendedLogs = payload.extended_logs;
+        }
         syncTransferFallbackPolling();
         if (state.mode === "bar") {
           renderBarView();
         } else {
           updateHeaderSpeed();
+          if (state.route === "log") renderLogsActiveTransfers();
           scheduleTasksRefresh();
         }
       });
@@ -473,11 +484,25 @@
       es.addEventListener("progress", (ev) => {
         const payload = safeParseJson(ev.data);
         if (!payload) return;
-        state.extendedLogs = Array.isArray(payload.extended_logs) ? payload.extended_logs : [];
+        if (Array.isArray(payload.extended_logs)) {
+          state.extendedLogs = payload.extended_logs;
+        } else if (payload.extended_logs === null) {
+          state.extendedLogs = [];
+        }
+        const prev = state.status || {};
+        const nextStatus = { ...prev };
+        if (payload.traffic && typeof payload.traffic === "object") {
+          nextStatus.traffic = { ...(prev.traffic || { tx: 0, rx: 0 }), ...payload.traffic };
+        }
+        if (payload.total_status !== undefined && payload.total_status !== null) {
+          nextStatus.total_status = payload.total_status;
+        }
+        state.status = nextStatus;
         syncTransferFallbackPolling();
         if (state.mode === "bar") {
           renderBarView();
         } else {
+          updateHeaderSpeed();
           if (state.route === "log") renderLogsActiveTransfers();
           if (state.route === "task") scheduleTasksRefresh(400);
         }
@@ -965,9 +990,65 @@
     }
   }
 
+  function joinWinPath(base, rel) {
+    const b = String(base || "").trim().replace(/[\\/]+$/, "");
+    const r = String(rel || "").trim().replace(/^[/\\]+/, "").replace(/\//g, "\\");
+    if (!b) return r;
+    if (!r) return b;
+    return `${b}\\${r}`;
+  }
+
+  function isAbsoluteWinPath(p) {
+    const s = String(p || "").trim();
+    return /^[A-Za-z]:[\\/]/.test(s) || /^\\\\/.test(s);
+  }
+
+  function resolveLocalPath(item) {
+    if (!item) return "";
+    if (typeof item === "string") return item;
+    if (item.local_path && String(item.local_path).trim()) {
+      return String(item.local_path).trim();
+    }
+    const rawPath = String(item.path || "").trim();
+    if (isAbsoluteWinPath(rawPath)) {
+      return rawPath;
+    }
+    const tid = item.task_id !== undefined && item.task_id !== null ? Number(item.task_id) : null;
+    let task = tid !== null && !Number.isNaN(tid)
+      ? state.tasks.find((t) => Number(t.id) === tid)
+      : null;
+    if (!task && state.tasks.length === 1) {
+      task = state.tasks[0];
+    }
+    const base = task ? (task.local_path || task.pc_path) : "";
+    if (base) {
+      return joinWinPath(base, rawPath);
+    }
+    return rawPath;
+  }
+
   function revealPath(path) {
-    if (!path) return;
-    tauriInvoke("reveal_in_explorer", { path }).catch((e) => showToast(e.message || String(e), "err"));
+    const target = String(path || "").trim();
+    if (!target) return;
+    tauriInvoke("reveal_in_explorer", { path: target }).catch((e) => showToast(e.message || String(e), "err"));
+  }
+
+  function getTransferDisplayMeta(item, traffic) {
+    const rawProgress = Math.max(0, Math.min(1, Number(item.progress) || 0));
+    const pct = Math.max(0, Math.min(100, Math.round(rawProgress * 100)));
+    const totalSize = Math.max(0, Number(item.file_size) || 0);
+    const transferredSize = item.transferred_bytes !== undefined
+      ? Math.max(0, Number(item.transferred_bytes) || 0)
+      : Math.round(totalSize * rawProgress);
+    const isDownload = Number(item.action_code) === 2;
+    const actVerb = isDownload ? "下载中" : "上传中";
+    const actShort = ACTION_CODE_TEXT[item.action_code] || (isDownload ? "下载" : "上传");
+    const sizeText = totalSize > 0 ? `${fmtBytes(transferredSize)} / ${fmtBytes(totalSize)}` : "";
+    const dirSpeed = isDownload ? Number(traffic?.rx || 0) : Number(traffic?.tx || 0);
+    const rowSpeed = Number(item.speed_bps ?? dirSpeed) || 0;
+    const speedText = rowSpeed > 0 ? `${isDownload ? "↓" : "↑"} ${fmtSpeed(rowSpeed)}` : "";
+    const revealTarget = resolveLocalPath(item);
+    return { pct, totalSize, transferredSize, isDownload, actVerb, actShort, sizeText, rowSpeed, speedText, revealTarget };
   }
 
   // ---------------------------------------------------------------------------
@@ -986,6 +1067,7 @@
   function renderLogsActiveTransfers() {
     const box = document.getElementById("activeTransfersHost");
     if (!box) return;
+    const traffic = (state.status && state.status.traffic) || { tx: 0, rx: 0 };
     if (!state.extendedLogs.length) {
       box.innerHTML = "";
       return;
@@ -994,25 +1076,31 @@
       <div class="active-transfers">
         <div class="active-transfers-head">
           <span>正在传输 (${state.extendedLogs.length})</span>
-          <span class="nas-meta">实时进度</span>
+          <span class="active-transfers-speeds">
+            <span class="speed-up">↑ ${escapeHtml(fmtSpeed(traffic.tx || 0))}</span>
+            <span class="speed-down">↓ ${escapeHtml(fmtSpeed(traffic.rx || 0))}</span>
+          </span>
         </div>
         ${state.extendedLogs
           .map((item) => {
-            const pct = Math.max(0, Math.min(100, Math.round((Number(item.progress) || 0) * 100)));
-            const act = ACTION_CODE_TEXT[item.action_code] || "传输";
+            const m = getTransferDisplayMeta(item, traffic);
             return `
               <div class="transfer-row">
                 <img class="log-file-icon" src="${fileIconForName(item.name, item.is_dir)}" alt="" />
-                <span class="transfer-name" title="${escapeHtml(item.path)}">${escapeHtml(middleEllipsis(item.name, 36))}</span>
-                <span class="nas-meta">${escapeHtml(act)} · ${fmtBytes(item.file_size || 0)}</span>
-                <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-                <span style="width:36px;text-align:right;">${pct}%</span>
+                <button class="transfer-name meta-clickable" data-log-path="${escapeHtml(m.revealTarget)}" title="${escapeHtml(m.revealTarget || item.path)}" type="button">${escapeHtml(middleEllipsis(item.name, 36))}</button>
+                <span class="transfer-meta">${escapeHtml(m.actShort)}${m.sizeText ? ` · ${escapeHtml(m.sizeText)}` : ""}</span>
+                ${m.speedText ? `<span class="transfer-speed-badge ${m.isDownload ? "rx" : "tx"}">${escapeHtml(m.speedText)}</span>` : ""}
+                <div class="progress-track"><div class="progress-fill" style="width:${m.pct}%"></div></div>
+                <span class="transfer-pct">${m.pct}%</span>
               </div>
             `;
           })
           .join("")}
       </div>
     `;
+    box.querySelectorAll("[data-log-path]").forEach((el) => {
+      el.onclick = () => revealPath(el.dataset.logPath);
+    });
   }
 
   function renderLogsView() {
@@ -1054,12 +1142,13 @@
                     const errDesc = ERROR_CODE_TEXT[row.failed_code] || "同步异常";
                     eventText = row.failed_text ? `${actLabel}-${errDesc}: ${row.failed_text}` : `${actLabel}-${errDesc}`;
                   }
+                  const rowPath = resolveLocalPath(row);
                   return `
                     <tr>
                       <td>
                         <span class="log-file-cell">
                           <img class="log-file-icon" src="${fileIconForName(row.name, row.is_dir)}" alt="" />
-                          <span class="meta-clickable" data-log-path="${escapeHtml(row.path)}" title="${escapeHtml(row.path)}">${escapeHtml(middleEllipsis(row.name, 34))}</span>
+                          <span class="meta-clickable" data-log-path="${escapeHtml(rowPath)}" title="${escapeHtml(rowPath || row.path)}">${escapeHtml(middleEllipsis(row.name, 34))}</span>
                         </span>
                       </td>
                       <td title="${escapeHtml(taskName)}">${escapeHtml(taskName)}</td>
@@ -1122,6 +1211,8 @@
     const logDays = map.log_save_day || "0";
     const logSize = map.log_save_size || "0";
     const sys = state.systemInfo || {};
+    const dataDir = sys.data_dir || s.data_dir || "";
+    const logPath = sys.log_path || s.log_path || (dataDir ? joinWinPath(dataDir, "fnsync.log") : "");
 
     root.innerHTML = `
       <div class="settings-wrap">
@@ -1230,10 +1321,13 @@
             <span class="info-key">命名管道</span>
             <span class="info-val">${escapeHtml(sys.pipe_name || s.pipe_name || "-")}</span>
             <span class="info-key">数据目录</span>
-            <span class="info-val">${escapeHtml(sys.data_dir || s.data_dir || "-")}</span>
+            <span class="info-val">${escapeHtml(dataDir || "-")}</span>
+            <span class="info-key">日志文件</span>
+            <span class="info-val">${escapeHtml(logPath || "-")}</span>
           </div>
-          <div style="margin-top:12px;">
-            <button class="btn sm" id="btnOpenDataDir" type="button">打开数据目录</button>
+          <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn sm" id="btnOpenDataDir" type="button" ${dataDir ? "" : "disabled"}>打开数据目录</button>
+            <button class="btn sm" id="btnOpenLogFile" type="button" ${(logPath || dataDir) ? "" : "disabled"}>打开日志文件</button>
           </div>
         </div>
       </div>
@@ -1315,8 +1409,12 @@
     });
 
     document.getElementById("btnOpenDataDir").onclick = () => {
-      const dir = sys.data_dir || s.data_dir;
-      if (dir) revealPath(dir);
+      if (dataDir) revealPath(dataDir);
+    };
+
+    document.getElementById("btnOpenLogFile").onclick = () => {
+      const target = logPath || dataDir;
+      if (target) revealPath(target);
     };
   }
 
@@ -2721,13 +2819,17 @@
 
   async function loadBarData() {
     try {
-      const [snap, logsResp] = await Promise.all([
+      const [snap, logsResp, tasksResp] = await Promise.all([
         api("/api/status"),
-        api("/api/logs?page=1&page_size=50")
+        api("/api/logs?page=1&page_size=50"),
+        api("/api/tasks").catch(() => null)
       ]);
       state.status = snap;
       state.extendedLogs = Array.isArray(snap?.extended_logs) ? snap.extended_logs : [];
       state.barLogs = Array.isArray(logsResp?.list) ? logsResp.list : [];
+      if (Array.isArray(tasksResp)) {
+        state.tasks = tasksResp;
+      }
       syncTransferFallbackPolling();
     } catch (_) {}
     if (state.mode === "bar") renderBarView();
@@ -2828,17 +2930,23 @@
 
     const activeHtml = state.extendedLogs
       .map((item) => {
-        const pct = Math.max(0, Math.min(100, Math.round((Number(item.progress) || 0) * 100)));
-        const actLabel = Number(item.action_code) === 2 ? "下载中" : "上传中";
-        const subText = pct <= 0 ? "准备中..." : `${actLabel} ${pct}%`;
+        const m = getTransferDisplayMeta(item, traffic);
+        const statusLabel = m.pct <= 0 && m.rowSpeed <= 0 ? "准备中..." : m.actVerb;
         return `
-          <div class="bar-item">
+          <div class="bar-item bar-item-active">
             <img class="bar-item-icon" src="${fileIconForName(item.name, item.is_dir)}" alt="" />
             <div class="bar-item-main">
-              <button class="bar-item-name" data-bar-path="${escapeHtml(item.path)}" title="${escapeHtml(item.path)}" type="button">${escapeHtml(middleEllipsis(item.name, 26))}</button>
+              <div class="bar-item-top">
+                <button class="bar-item-name" data-bar-path="${escapeHtml(m.revealTarget)}" title="${escapeHtml(m.revealTarget || item.path)}" type="button">${escapeHtml(middleEllipsis(item.name, 22))}</button>
+                <span class="bar-item-pct">${m.pct}%</span>
+              </div>
               <div class="bar-progress-row">
-                <div class="bar-progress-track"><div class="bar-progress-fill" style="width:${pct}%"></div></div>
-                <span class="bar-item-sub">${escapeHtml(subText)}</span>
+                <div class="bar-progress-track"><div class="bar-progress-fill" style="width:${m.pct}%"></div></div>
+              </div>
+              <div class="bar-item-sub bar-item-transfer-meta">
+                <span class="bar-transfer-badge ${m.isDownload ? "rx" : "tx"}">${escapeHtml(statusLabel)}</span>
+                ${m.sizeText ? `<span class="bar-transfer-size">${escapeHtml(m.sizeText)}</span>` : ""}
+                ${m.speedText ? `<span class="bar-speed-badge ${m.isDownload ? "rx" : "tx"}">${escapeHtml(m.speedText)}</span>` : ""}
               </div>
             </div>
           </div>
@@ -2851,11 +2959,12 @@
         const isErr = Number(row.status) === 0 || Number(row.action_code) === 5;
         const actLabel = isErr ? "失败" : BAR_ACTION_LABEL[row.action_code] || "已完成";
         const relTime = formatRelativeTime(row.created_at);
+        const rowPath = resolveLocalPath(row);
         return `
           <div class="bar-item">
             <img class="bar-item-icon" src="${fileIconForName(row.name, row.is_dir)}" alt="" />
             <div class="bar-item-main">
-              <button class="bar-item-name" data-bar-path="${escapeHtml(row.path)}" title="${escapeHtml(row.path)}" type="button">${escapeHtml(middleEllipsis(row.name, 25))}</button>
+              <button class="bar-item-name" data-bar-path="${escapeHtml(rowPath)}" title="${escapeHtml(rowPath || row.path)}" type="button">${escapeHtml(middleEllipsis(row.name, 25))}</button>
               <div class="bar-item-sub">
                 <span class="bar-item-action ${isErr ? "err" : ""}">${escapeHtml(actLabel)}</span>
               </div>

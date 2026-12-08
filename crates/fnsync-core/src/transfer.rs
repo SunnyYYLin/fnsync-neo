@@ -4,6 +4,7 @@
 //! Matches `docs/03-auth-and-sync-protocol.md` §6 (`uploader.rs`, `downloader.rs`, `deleter.rs`, `travel.rs`).
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -120,6 +121,18 @@ pub async fn upload_file(
     remote_path: &str,
     opts: UploadOptions,
 ) -> CoreResult<UploadOutcome> {
+    upload_file_with_progress(client, local_path, remote_path, opts, None).await
+}
+
+/// Uploads a local file to `remote_path` while invoking `progress_cb(bytes_sent, total_bytes)`
+/// per streamed upload chunk (`256 KiB`).
+pub async fn upload_file_with_progress(
+    client: &SyncClient,
+    local_path: &Path,
+    remote_path: &str,
+    opts: UploadOptions,
+    progress_cb: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+) -> CoreResult<UploadOutcome> {
     let (fmtime_secs, file_ct_secs, local_bytes) = read_local_file_with_retry(local_path).await?;
     let checksum = compute_md5_hex(&local_bytes);
 
@@ -160,6 +173,7 @@ pub async fn upload_file(
         diff_md5,
         content_version: opts.content_version,
         body,
+        progress_cb,
     };
 
     let bytes_sent = req.body.len() as u64;
@@ -305,6 +319,11 @@ pub async fn download_to_file(
     }
     file.flush().await?;
     drop(file);
+    if written == 0 {
+        if let Some(cb) = progress_cb {
+            cb(0, total_expected);
+        }
+    }
 
     if let Some(expected_total) = meta.origin_len.or(opts.expected_size) {
         if expected_total > 0 && written < expected_total {
@@ -410,6 +429,11 @@ pub async fn hydrate_to_sink(
     }
 
     sink.finish().await?;
+    if offset == 0 {
+        if let Some(cb) = progress_cb {
+            cb(0, total_expected);
+        }
+    }
     Ok(DownloadOutcome {
         server_version: meta.version,
         content_version: meta.content_version,

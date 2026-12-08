@@ -42,7 +42,10 @@ const WM_APP_UPDATE_STATUS: u32 = WM_APP + 2;
 const WM_APP_EXIT: u32 = WM_APP + 3;
 
 const TIMER_SINGLE_CLICK: usize = 1;
+const TIMER_TRAY_ANIM: usize = 2;
 const SINGLE_CLICK_DELAY_MS: u32 = 220;
+const TRAY_ANIM_INTERVAL_MS: u32 = 180;
+const TRAY_ANIM_FRAME_COUNT: usize = 4;
 const BAR_WINDOW_TITLE: &str = "飞牛同步状态";
 
 const IDM_STATUS_HEADER: usize = 1000;
@@ -162,6 +165,14 @@ impl TrayBadge {
     }
 }
 
+fn is_syncing_status(s: SyncTotalStatus) -> bool {
+    matches!(s, SyncTotalStatus::Syncing | SyncTotalStatus::Connecting)
+}
+
+fn hicon_from_raw(raw: isize) -> HICON {
+    HICON(raw as *mut core::ffi::c_void)
+}
+
 struct TrayContext {
     engine: Arc<SyncEngine>,
     runtime: tokio::runtime::Handle,
@@ -169,12 +180,15 @@ struct TrayContext {
     shutdown_notify: Arc<Notify>,
     current_status: AtomicU8,
     paused_all: AtomicBool,
+    syncing_active: AtomicBool,
+    anim_frame: AtomicU8,
     last_click_x: AtomicI32,
     last_click_y: AtomicI32,
     started_at: Instant,
     last_dblclk_ms: AtomicU64,
     taskbar_created_msg: u32,
-    icons: [HICON; 4],
+    icons: [AtomicIsize; 4],
+    anim_icons: [AtomicIsize; TRAY_ANIM_FRAME_COUNT],
 }
 
 impl TrayContext {
@@ -188,7 +202,34 @@ impl TrayContext {
 
     fn current_icon(&self) -> HICON {
         let badge = TrayBadge::from_total_status(self.sync_status()) as usize;
-        self.icons[badge]
+        hicon_from_raw(self.icons[badge].load(Ordering::Acquire))
+    }
+
+    fn anim_icon(&self, frame_idx: usize) -> HICON {
+        let idx = frame_idx % TRAY_ANIM_FRAME_COUNT;
+        hicon_from_raw(self.anim_icons[idx].load(Ordering::Acquire))
+    }
+
+    fn active_display_icon(&self) -> HICON {
+        if self.syncing_active.load(Ordering::Acquire) {
+            self.anim_icon(self.anim_frame.load(Ordering::Acquire) as usize)
+        } else {
+            self.current_icon()
+        }
+    }
+
+    fn destroy_all_icons(&self) {
+        for slot in self.icons.iter().chain(self.anim_icons.iter()) {
+            let raw = slot.swap(0, Ordering::AcqRel);
+            if raw != 0 {
+                let icon = hicon_from_raw(raw);
+                if !icon.is_invalid() {
+                    unsafe {
+                        let _ = DestroyIcon(icon);
+                    }
+                }
+            }
+        }
     }
 
     fn tooltip_text(&self) -> String {
@@ -240,13 +281,7 @@ impl TrayContext {
 
 impl Drop for TrayContext {
     fn drop(&mut self) {
-        for icon in self.icons {
-            if !icon.is_invalid() {
-                unsafe {
-                    let _ = DestroyIcon(icon);
-                }
-            }
-        }
+        self.destroy_all_icons();
     }
 }
 
@@ -291,6 +326,19 @@ pub fn run_tray_loop(
         create_badge_icon(TrayBadge::Paused)?,
         create_badge_icon(TrayBadge::Error)?,
     ];
+    let anim_icons = match load_sync_anim_frames() {
+        Ok(frames) => frames,
+        Err(e) => {
+            for icon in icons {
+                if !icon.is_invalid() {
+                    unsafe {
+                        let _ = DestroyIcon(icon);
+                    }
+                }
+            }
+            return Err(e);
+        }
+    };
 
     let taskbar_created_msg = unsafe {
         RegisterWindowMessageW(PCWSTR(to_wide_null("TaskbarCreated").as_ptr()))
@@ -303,12 +351,15 @@ pub fn run_tray_loop(
         shutdown_notify: Arc::clone(&shutdown_notify),
         current_status: AtomicU8::new(SyncTotalStatus::NoTask as u8),
         paused_all: AtomicBool::new(false),
+        syncing_active: AtomicBool::new(false),
+        anim_frame: AtomicU8::new(0),
         last_click_x: AtomicI32::new(0),
         last_click_y: AtomicI32::new(0),
         started_at: Instant::now(),
         last_dblclk_ms: AtomicU64::new(0),
         taskbar_created_msg,
-        icons,
+        icons: icons.map(|ic| AtomicIsize::new(ic.0 as isize)),
+        anim_icons: anim_icons.map(|ic| AtomicIsize::new(ic.0 as isize)),
     });
     ctx.refresh_snapshot();
 
@@ -417,7 +468,25 @@ unsafe extern "system" fn tray_wnd_proc(
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
         if let Some(ctx) = get_ctx(hwnd) {
-            let _ = shell_notify_add_or_modify(hwnd, NIM_ADD, ctx.current_icon(), &ctx.tooltip_text());
+            if is_syncing_status(ctx.sync_status()) {
+                ctx.syncing_active.store(true, Ordering::Release);
+                ctx.anim_frame.store(0, Ordering::Release);
+                let _ = shell_notify_add_or_modify(
+                    hwnd,
+                    NIM_ADD,
+                    ctx.anim_icon(0),
+                    &ctx.tooltip_text(),
+                );
+                let _ = SetTimer(hwnd, TIMER_TRAY_ANIM, TRAY_ANIM_INTERVAL_MS, None);
+                tracing::info!("tray sync animation started");
+            } else {
+                let _ = shell_notify_add_or_modify(
+                    hwnd,
+                    NIM_ADD,
+                    ctx.current_icon(),
+                    &ctx.tooltip_text(),
+                );
+            }
         }
         return LRESULT(0);
     }
@@ -427,19 +496,36 @@ unsafe extern "system" fn tray_wnd_proc(
     };
 
     if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
-        let _ = shell_notify_add_or_modify(hwnd, NIM_ADD, ctx.current_icon(), &ctx.tooltip_text());
+        let _ = shell_notify_add_or_modify(
+            hwnd,
+            NIM_ADD,
+            ctx.active_display_icon(),
+            &ctx.tooltip_text(),
+        );
         return LRESULT(0);
     }
 
     match msg {
         WM_APP_UPDATE_STATUS => {
             ctx.refresh_snapshot();
-            let _ = shell_notify_add_or_modify(
-                hwnd,
-                NIM_MODIFY,
-                ctx.current_icon(),
-                &ctx.tooltip_text(),
-            );
+            let should_animate = is_syncing_status(ctx.sync_status());
+            let was_active = ctx.syncing_active.swap(should_animate, Ordering::AcqRel);
+            let icon = match (was_active, should_animate) {
+                (false, true) => {
+                    ctx.anim_frame.store(0, Ordering::Release);
+                    let _ = SetTimer(hwnd, TIMER_TRAY_ANIM, TRAY_ANIM_INTERVAL_MS, None);
+                    tracing::info!("tray sync animation started");
+                    ctx.anim_icon(0)
+                }
+                (true, true) => ctx.anim_icon(ctx.anim_frame.load(Ordering::Acquire) as usize),
+                (true, false) => {
+                    let _ = KillTimer(hwnd, TIMER_TRAY_ANIM);
+                    tracing::info!("tray sync animation stopped");
+                    ctx.current_icon()
+                }
+                (false, false) => ctx.current_icon(),
+            };
+            let _ = shell_notify_add_or_modify(hwnd, NIM_MODIFY, icon, &ctx.tooltip_text());
             LRESULT(0)
         }
         WM_APP_EXIT => {
@@ -486,6 +572,16 @@ unsafe extern "system" fn tray_wnd_proc(
                 if let Err(e) = toggle_bar_popup(&ctx.dashboard_url, x, y) {
                     tracing::warn!("failed to toggle bar popup: {e}");
                 }
+            } else if wparam.0 == TIMER_TRAY_ANIM && ctx.syncing_active.load(Ordering::Acquire) {
+                let next_frame =
+                    (ctx.anim_frame.load(Ordering::Acquire) as usize + 1) % TRAY_ANIM_FRAME_COUNT;
+                ctx.anim_frame.store(next_frame as u8, Ordering::Release);
+                let _ = shell_notify_add_or_modify(
+                    hwnd,
+                    NIM_MODIFY,
+                    ctx.anim_icon(next_frame),
+                    &ctx.tooltip_text(),
+                );
             }
             LRESULT(0)
         }
@@ -517,7 +613,11 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_SINGLE_CLICK);
+            let _ = KillTimer(hwnd, TIMER_TRAY_ANIM);
+            ctx.syncing_active.store(false, Ordering::Release);
             let _ = shell_notify_delete(hwnd);
+            ctx.destroy_all_icons();
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -630,10 +730,10 @@ fn shell_notify_delete(hwnd: HWND) -> bool {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) }.as_bool()
 }
 
-fn load_provider_icon() -> Option<HICON> {
+fn load_asset_icon(file_name: &str) -> Option<HICON> {
     let exe_path = std::env::current_exe().ok()?;
     let exe_dir = exe_path.parent()?;
-    let icon_path = exe_dir.join("assets").join("provider.ico");
+    let icon_path = exe_dir.join("assets").join(file_name);
     if !icon_path.is_file() {
         return None;
     }
@@ -665,13 +765,88 @@ fn load_provider_icon() -> Option<HICON> {
     Some(HICON(handle.0))
 }
 
+fn load_provider_icon() -> Option<HICON> {
+    load_asset_icon("provider.ico")
+}
+
+fn load_sync_anim_frames() -> Result<[HICON; TRAY_ANIM_FRAME_COUNT], String> {
+    let mut loaded: Vec<HICON> = Vec::with_capacity(TRAY_ANIM_FRAME_COUNT);
+    for idx in 0..TRAY_ANIM_FRAME_COUNT {
+        if let Some(icon) = load_asset_icon(&format!("tray_anim_{idx}.ico")) {
+            loaded.push(icon);
+        } else {
+            // Fall back as a complete 4-frame set so animation remains visually consistent.
+            for icon in loaded {
+                if !icon.is_invalid() {
+                    unsafe {
+                        let _ = DestroyIcon(icon);
+                    }
+                }
+            }
+            let mut frames = [HICON::default(); TRAY_ANIM_FRAME_COUNT];
+            for (f_idx, slot) in frames.iter_mut().enumerate() {
+                match create_sync_anim_frame(f_idx) {
+                    Ok(icon) => *slot = icon,
+                    Err(e) => {
+                        for prev in &frames[..f_idx] {
+                            if !prev.is_invalid() {
+                                unsafe {
+                                    let _ = DestroyIcon(*prev);
+                                }
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            return Ok(frames);
+        }
+    }
+    Ok([loaded[0], loaded[1], loaded[2], loaded[3]])
+}
+
+fn render_sync_anim_pixels(frame_idx: usize) -> Vec<u8> {
+    const W: usize = 32;
+    const H: usize = 32;
+    let mut pixels = vec![0u8; W * H * 4];
+    let frame = frame_idx % TRAY_ANIM_FRAME_COUNT;
+    let start_angle = (frame as f32) * std::f32::consts::FRAC_PI_2 - std::f32::consts::FRAC_PI_2;
+    let active_arc_span = std::f32::consts::PI * 1.15;
+
+    for y in 0..H {
+        for x in 0..W {
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = (y * W + x) * 4;
+            if (12.0..=13.5).contains(&dist) || (5.5..7.0).contains(&dist) {
+                pixels[idx..idx + 4].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+            } else if (7.0..12.0).contains(&dist) {
+                let theta = dy.atan2(dx);
+                let diff = (theta - start_angle).rem_euclid(std::f32::consts::TAU);
+                if diff <= active_arc_span {
+                    // FnSync blue (#3b82f6 in BGRA) for the rotating arc
+                    pixels[idx..idx + 4].copy_from_slice(&[0xf6, 0x82, 0x3b, 0xff]);
+                } else {
+                    // Subtle slate track (#b0bcc8 in BGRA)
+                    pixels[idx..idx + 4].copy_from_slice(&[0xc8, 0xbc, 0xb0, 0xff]);
+                }
+            }
+        }
+    }
+    pixels
+}
+
+fn create_sync_anim_frame(frame_idx: usize) -> Result<HICON, String> {
+    let pixels = render_sync_anim_pixels(frame_idx);
+    create_argb_icon_from_pixels(32, 32, &pixels)
+}
+
 fn create_badge_icon(badge: TrayBadge) -> Result<HICON, String> {
     const W: usize = 32;
     const H: usize = 32;
     let color = badge.bgra();
     let mut pixels = vec![0u8; W * H * 4];
-    let mask_stride = W.div_ceil(16) * 2;
-    let mut mask_bits = vec![0xFFu8; mask_stride * H];
 
     for y in 0..H {
         for x in 0..W {
@@ -687,6 +862,18 @@ fn create_badge_icon(badge: TrayBadge) -> Result<HICON, String> {
                     pixels[idx..idx + 4].copy_from_slice(&color);
                 }
             }
+        }
+    }
+
+    create_argb_icon_from_pixels(W, H, &pixels)
+}
+
+fn create_argb_icon_from_pixels(w: usize, h: usize, pixels: &[u8]) -> Result<HICON, String> {
+    let mask_stride = w.div_ceil(16) * 2;
+    let mut mask_bits = vec![0xFFu8; mask_stride * h];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
             if pixels[idx + 3] > 0 {
                 mask_bits[y * mask_stride + (x / 8)] &= !(1u8 << (7 - (x % 8)));
             }
@@ -695,8 +882,8 @@ fn create_badge_icon(badge: TrayBadge) -> Result<HICON, String> {
 
     let color_bmp: HBITMAP = unsafe {
         CreateBitmap(
-            W as i32,
-            H as i32,
+            w as i32,
+            h as i32,
             1,
             32,
             Some(pixels.as_ptr().cast()),
@@ -708,8 +895,8 @@ fn create_badge_icon(badge: TrayBadge) -> Result<HICON, String> {
 
     let mask_bmp: HBITMAP = unsafe {
         CreateBitmap(
-            W as i32,
-            H as i32,
+            w as i32,
+            h as i32,
             1,
             1,
             Some(mask_bits.as_ptr().cast()),
@@ -755,6 +942,32 @@ mod tests {
         ] {
             let icon = create_badge_icon(badge).expect("create_badge_icon should succeed");
             assert!(!icon.is_invalid(), "HICON should be valid");
+            unsafe {
+                DestroyIcon(icon).expect("DestroyIcon should succeed");
+            }
+        }
+    }
+
+    #[test]
+    fn create_sync_anim_frame_returns_distinct_valid_icons() {
+        let mut icons = Vec::with_capacity(TRAY_ANIM_FRAME_COUNT);
+        let mut handles = std::collections::HashSet::new();
+        let mut bitmaps = std::collections::HashSet::new();
+        for idx in 0..TRAY_ANIM_FRAME_COUNT {
+            let pixels = render_sync_anim_pixels(idx);
+            assert!(
+                bitmaps.insert(pixels),
+                "frame {idx} pixel buffer should be distinct"
+            );
+            let icon = create_sync_anim_frame(idx).expect("create_sync_anim_frame should succeed");
+            assert!(!icon.is_invalid(), "frame {idx} HICON should be valid");
+            assert!(
+                handles.insert(icon.0 as isize),
+                "frame {idx} HICON handle should be distinct"
+            );
+            icons.push(icon);
+        }
+        for icon in icons {
             unsafe {
                 DestroyIcon(icon).expect("DestroyIcon should succeed");
             }

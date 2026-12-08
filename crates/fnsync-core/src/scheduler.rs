@@ -332,12 +332,24 @@ impl StatusTracker {
 
     /// `IncrementStatus`: increments active processing item & byte counters.
     pub async fn increment_processing(&self, task_id: i64, file_bytes: u64) {
-        let mut map = self.tasks.write().await;
-        let entry = map.entry(task_id).or_default();
-        entry.processing_file_count = entry.processing_file_count.saturating_add(1);
-        entry.processing_file_size = entry.processing_file_size.saturating_add(file_bytes);
-        if matches!(entry.status, TaskStatus::Idle | TaskStatus::Completed) {
-            entry.status = TaskStatus::Syncing;
+        let became_syncing = {
+            let mut map = self.tasks.write().await;
+            let entry = map.entry(task_id).or_default();
+            entry.processing_file_count = entry.processing_file_count.saturating_add(1);
+            entry.processing_file_size = entry.processing_file_size.saturating_add(file_bytes);
+            if matches!(
+                entry.status,
+                TaskStatus::Idle | TaskStatus::Completed | TaskStatus::SegmentCompleted
+            ) {
+                entry.status = TaskStatus::Syncing;
+                true
+            } else {
+                false
+            }
+        };
+        if became_syncing {
+            self.broadcast_status_change(task_id, TaskStatus::Syncing)
+                .await;
         }
     }
 
@@ -756,4 +768,61 @@ fn current_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn increment_processing_transitions_and_broadcasts_syncing() {
+        let tracker = StatusTracker::new();
+        let mut rx = tracker.subscribe();
+
+        tracker.init_task_status(1, TaskStatus::SegmentCompleted).await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            EngineEvent::TaskStatusChanged {
+                task_id: 1,
+                status: TaskStatus::SegmentCompleted
+            }
+        ));
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            EngineEvent::GlobalStatusUpdated { .. }
+        ));
+
+        tracker.increment_processing(1, 512).await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            EngineEvent::TaskStatusChanged {
+                task_id: 1,
+                status: TaskStatus::Syncing
+            }
+        ));
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            EngineEvent::GlobalStatusUpdated {
+                total_status: SyncTotalStatus::Syncing,
+                ..
+            }
+        ));
+
+        // Second item while already Syncing should not re-broadcast TaskStatusChanged.
+        tracker.increment_processing(1, 256).await;
+        assert!(rx.try_recv().is_err());
+
+        // Transition from Idle also broadcasts Syncing.
+        tracker.init_task_status(2, TaskStatus::Idle).await;
+        let _ = rx.recv().await.unwrap();
+        let _ = rx.recv().await.unwrap();
+        tracker.increment_processing(2, 128).await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            EngineEvent::TaskStatusChanged {
+                task_id: 2,
+                status: TaskStatus::Syncing
+            }
+        ));
+    }
 }

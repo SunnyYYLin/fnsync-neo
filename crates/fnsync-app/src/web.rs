@@ -484,7 +484,17 @@ async fn serialize_engine_event(engine: &SyncEngine, ev: EngineEvent) -> (&'stat
             )
         }
         EngineEvent::Progress { extended_logs } => {
-            ("progress", json!({ "extended_logs": extended_logs }))
+            let traffic = engine.get_traffic().await;
+            let total_status = engine.get_sync_total_status().await;
+            (
+                "progress",
+                json!({
+                    "extended_logs": extended_logs,
+                    "traffic": traffic,
+                    "total_status": total_status as i32,
+                    "total_status_label": status_label(total_status),
+                }),
+            )
         }
         EngineEvent::LogAdded { task_id, log_id } => {
             ("log_added", json!({ "task_id": task_id, "log_id": log_id }))
@@ -1792,10 +1802,46 @@ fn default_page() -> u64 {
     1
 }
 
+#[derive(Serialize)]
+struct EnrichedLogRow {
+    #[serde(flatten)]
+    log: fnsync_proto::models::LogRow,
+    local_path: Option<String>,
+}
+
+#[derive(Serialize)]
+struct EnrichedQueryLogsResponse {
+    total: u64,
+    list: Vec<EnrichedLogRow>,
+}
+
+fn resolve_log_local_path(pc_path: &str, entry_path: &str) -> Option<String> {
+    let base = pc_path.trim();
+    if base.is_empty() {
+        return None;
+    }
+    let rel_norm = entry_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_string();
+    if rel_norm.is_empty() {
+        return Some(base.to_string());
+    }
+    let mut joined = PathBuf::from(base);
+    for seg in rel_norm.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if seg == ".." {
+            continue;
+        }
+        joined.push(seg);
+    }
+    Some(joined.to_string_lossy().into_owned())
+}
+
 async fn get_logs(
     State(state): State<AppState>,
     Query(q): Query<LogsQuery>,
-) -> Result<Json<fnsync_proto::models::QueryLogsResponse>, ApiError> {
+) -> Result<Json<EnrichedQueryLogsResponse>, ApiError> {
     let resp = state
         .store
         .query_logs(&GetLogsParams {
@@ -1810,7 +1856,27 @@ async fn get_logs(
             status: q.status,
         })
         .map_err(ApiError::from_core)?;
-    Ok(Json(resp))
+    let task_pc_paths: HashMap<i64, String> = state
+        .store
+        .get_all_tasks()
+        .map_err(ApiError::from_core)?
+        .into_iter()
+        .map(|t| (t.id, t.pc_path))
+        .collect();
+    let list = resp
+        .list
+        .into_iter()
+        .map(|log| {
+            let local_path = task_pc_paths
+                .get(&log.task_id)
+                .and_then(|pc_path| resolve_log_local_path(pc_path, &log.path));
+            EnrichedLogRow { log, local_path }
+        })
+        .collect();
+    Ok(Json(EnrichedQueryLogsResponse {
+        total: resp.total,
+        list,
+    }))
 }
 
 async fn delete_logs(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -2374,5 +2440,137 @@ mod tests {
             .await
             .expect("shutdown_notify should wake waiter")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn progress_event_includes_traffic_and_total_status() {
+        let store = Store::open_in_memory().unwrap();
+        let engine = SyncEngine::with_store(store);
+        let ev = EngineEvent::Progress {
+            extended_logs: vec![fnsync_proto::models::ExtendedLog {
+                name: "demo.bin".to_string(),
+                path: "sub/demo.bin".to_string(),
+                is_dir: 0,
+                file_size: Some(1024),
+                progress: Some(0.5),
+                status: 2,
+                created_at: 1_700_000_000_000,
+                failed_code: 0,
+                action_code: 1,
+            }],
+        };
+
+        let (name, payload) = serialize_engine_event(&engine, ev).await;
+        assert_eq!(name, "progress");
+        let parsed: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["extended_logs"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["extended_logs"][0]["name"], "demo.bin");
+        assert!(parsed["traffic"]["tx"].is_u64());
+        assert!(parsed["traffic"]["rx"].is_u64());
+        assert_eq!(parsed["total_status"], SyncTotalStatus::NoTask as i32);
+        assert_eq!(parsed["total_status_label"], "No Tasks");
+    }
+
+    #[tokio::test]
+    async fn get_logs_includes_computed_local_path() {
+        let (dir, state, base) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        let acc_id = state
+            .store
+            .insert_nas_account(&NasAccountCreate {
+                nas_id: "machine-log-test".into(),
+                uid: 1000,
+                nas_name: "TestNAS".into(),
+                address: "127.0.0.1:5667".into(),
+                username: "tester".into(),
+                conn_type: "ip".into(),
+                secret_data: String::new(),
+                long_token: "lt".into(),
+                token: "tk".into(),
+                failed_code: 0,
+                pub_key: String::new(),
+                secret: "sec".into(),
+                si: String::new(),
+                computer_name: "PC".into(),
+                fnos_version: String::new(),
+                cookie: String::new(),
+            })
+            .unwrap();
+        let pc_dir = dir.path().join("DocsSync");
+        std::fs::create_dir_all(&pc_dir).unwrap();
+        let task_id = state
+            .store
+            .create_task(&TaskEntryCreate {
+                name: "Docs".into(),
+                address: "127.0.0.1:5667".into(),
+                conn_type: "ip".into(),
+                uuid: Uuid::new_v4().to_string(),
+                identifier: "id".into(),
+                mode: SyncMode::Bisynchronous,
+                nas_path: "/vol1/1000/Docs".into(),
+                pc_path: pc_dir.to_string_lossy().into_owned(),
+                status: TaskStatus::Paused.as_i32(),
+                nas_acc_id: acc_id,
+                is_init_sync: 0,
+                filter_rule: FilterRule::default().to_db(),
+                open_cloud: false,
+            })
+            .unwrap();
+
+        state
+            .store
+            .insert_log(&fnsync_proto::models::LogEntry {
+                task_id,
+                action_code: 1,
+                is_dir: 0,
+                name: "report.pdf".into(),
+                path: "/nested/dir/report.pdf".into(),
+                status: 1,
+                failed_code: 0,
+                failed_text: None,
+                sync_folder: "Docs".into(),
+                payload: None,
+            })
+            .unwrap();
+        state
+            .store
+            .insert_log(&fnsync_proto::models::LogEntry {
+                task_id: 99999,
+                action_code: 2,
+                is_dir: 0,
+                name: "orphan.txt".into(),
+                path: "orphan.txt".into(),
+                status: 1,
+                failed_code: 0,
+                failed_text: None,
+                sync_folder: "Gone".into(),
+                payload: None,
+            })
+            .unwrap();
+
+        let logs_json: Value = client
+            .get(format!("{base}/api/logs?page=1&page_size=20"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(logs_json["total"], 2);
+        let list = logs_json["list"].as_array().unwrap();
+        let matched = list.iter().find(|r| r["name"] == "report.pdf").unwrap();
+        let expected_local = pc_dir
+            .join("nested")
+            .join("dir")
+            .join("report.pdf")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(matched["local_path"], expected_local);
+
+        let orphan = list.iter().find(|r| r["name"] == "orphan.txt").unwrap();
+        assert!(orphan["local_path"].is_null());
+
+        state.shutdown_notify.notify_waiters();
     }
 }

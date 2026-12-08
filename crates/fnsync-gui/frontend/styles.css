@@ -778,18 +778,35 @@ button, input, select, textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   margin-bottom: 8px;
   font-size: 12px;
   font-weight: 600;
+}
+
+.active-transfers-speeds {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
 .transfer-row {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 6px 0;
+  padding: 7px 6px;
+  margin: 0 -6px;
   border-top: 1px solid var(--divider-1);
+  border-radius: var(--radius-sm);
   font-size: 12px;
+  transition: background-color 0.12s ease;
+}
+
+.transfer-row:hover {
+  background: var(--fill-0);
 }
 
 .transfer-name {
@@ -798,10 +815,57 @@ button, input, select, textarea {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  color: var(--text-0);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.transfer-name.meta-clickable:hover {
+  color: var(--primary);
+}
+
+.transfer-meta {
+  flex-shrink: 0;
+  color: var(--text-2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.transfer-speed-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.transfer-speed-badge.rx {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.transfer-pct {
+  flex-shrink: 0;
+  width: 36px;
+  text-align: right;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-1);
+  font-variant-numeric: tabular-nums;
 }
 
 .progress-track {
-  width: 140px;
+  flex-shrink: 0;
+  width: 132px;
   height: 6px;
   border-radius: 999px;
   background: var(--fill-1);
@@ -1610,11 +1674,21 @@ button, input, select, textarea {
   align-items: center;
   gap: 12px;
   padding: 10px 20px;
+  min-width: 0;
   transition: background-color 0.12s ease;
 }
 
 .bar-item:hover {
   background: var(--fill-0);
+}
+
+.bar-item-active {
+  background: var(--card-bg);
+  border-bottom: 1px solid var(--divider-1);
+}
+
+.bar-item-active:hover {
+  background: var(--card-hover);
 }
 
 .bar-item-icon {
@@ -1632,7 +1706,16 @@ button, input, select, textarea {
   gap: 4px;
 }
 
+.bar-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
 .bar-item-name {
+  display: block;
   font-size: 13px;
   font-weight: 500;
   color: var(--text-0);
@@ -1647,8 +1730,22 @@ button, input, select, textarea {
   width: 100%;
 }
 
+.bar-item-top .bar-item-name {
+  width: auto;
+  flex: 1;
+  min-width: 0;
+}
+
 .bar-item-name:hover {
   color: var(--primary);
+}
+
+.bar-item-pct {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--primary);
+  font-variant-numeric: tabular-nums;
 }
 
 .bar-item-sub {
@@ -1656,7 +1753,53 @@ button, input, select, textarea {
   color: var(--text-2);
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bar-item-transfer-meta {
+  justify-content: flex-start;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.bar-transfer-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--primary);
+}
+
+.bar-transfer-badge.rx {
+  color: var(--success);
+}
+
+.bar-transfer-size {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.bar-speed-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.bar-speed-badge.rx {
+  background: var(--success-soft);
+  color: var(--success);
 }
 
 .bar-item-action.err {
@@ -1667,10 +1810,12 @@ button, input, select, textarea {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .bar-progress-track {
   flex: 1;
+  min-width: 0;
   height: 5px;
   border-radius: 999px;
   background: var(--fill-1);
@@ -1679,7 +1824,7 @@ button, input, select, textarea {
 
 .bar-progress-fill {
   height: 100%;
-  background: var(--primary);
+  background: linear-gradient(90deg, var(--primary) 0%, #4D96F2 100%);
   border-radius: 999px;
   transition: width 0.2s ease;
 }

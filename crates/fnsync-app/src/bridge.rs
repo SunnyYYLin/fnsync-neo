@@ -178,8 +178,13 @@ impl CloudFilesBridge {
                 return format!("{prefix}!Task-{}", task.id);
             }
         }
-        if !task.identifier.trim().is_empty() {
-            task.identifier.clone()
+        let ident = task.identifier.trim();
+        if !ident.is_empty() {
+            if ident.contains('!') {
+                ident.to_string()
+            } else {
+                format!("{ident}!Task-{}", task.id)
+            }
         } else {
             format!("FnSync!Task-{}", task.id)
         }

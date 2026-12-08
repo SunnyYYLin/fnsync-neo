@@ -988,7 +988,7 @@ async fn bridge_sync_root_identity_override_applies_prefix_and_aumid() {
     let default_bridge =
         CloudFilesBridge::new(store.clone(), tokio::runtime::Handle::current(), true).unwrap();
     let default_cfg = default_bridge.build_sync_root_config(&task);
-    assert_eq!(default_cfg.sync_root_id, "orig.SyncFile-u1-addr");
+    assert_eq!(default_cfg.sync_root_id, "orig.SyncFile-u1-addr!Task-7");
     assert_eq!(default_cfg.display_name, "MyDocs");
     assert_eq!(default_cfg.explicit_aumid, None);
 

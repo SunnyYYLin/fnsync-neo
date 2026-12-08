@@ -79,12 +79,35 @@ foreach ($extra in @("uninstall.ps1", "卸载飞牛同步ARM64.cmd", "FnSyncIden
 $testDataDir = Join-Path $env:LOCALAPPDATA "FnSync-ARM64-Test"
 $targetDb = Join-Path $DataDir "fnsync_state.sqlite"
 $sourceDb = Join-Path $testDataDir "fnsync_state.sqlite"
-if ($MigrateFromTest -and (Test-Path $sourceDb) -and (-not (Test-Path $targetDb))) {
-    Write-Host "正在迁移测试数据到正式数据目录..."
-    Copy-Item $sourceDb $targetDb -Force
-    foreach ($suffix in @("-wal", "-shm")) {
-        if (Test-Path "$sourceDb$suffix") {
-            Copy-Item "$sourceDb$suffix" "$targetDb$suffix" -Force
+if ($MigrateFromTest) {
+    # Unregister isolated FnSyncArm64Test!Task-* SyncRoots before formal SyncRoot IDs take over
+    foreach ($hive in @("HKLM:", "HKCU:")) {
+        $srmBase = "$hive\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"
+        if (Test-Path $srmBase) {
+            Get-ChildItem -Path $srmBase -ErrorAction SilentlyContinue |
+                Where-Object { $_.PSChildName -like "FnSyncArm64Test!Task-*" } |
+                ForEach-Object {
+                    $id = $_.PSChildName
+                    try {
+                        $null = [Windows.Storage.Provider.StorageProviderSyncRootManager, Windows.Storage.Provider, ContentType=WindowsRuntime]
+                        [Windows.Storage.Provider.StorageProviderSyncRootManager]::Unregister($id)
+                        Write-Host "已注销旧测试 SyncRoot: $id"
+                    } catch {
+                        # Fallback to direct registry cleanup of the test SyncRoot key if WinRT already detached
+                    }
+                    if (Test-Path $_.PSPath) {
+                        Remove-Item -Path $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                }
+        }
+    }
+    if ((Test-Path $sourceDb) -and (-not (Test-Path $targetDb))) {
+        Write-Host "正在迁移测试数据到正式数据目录..."
+        Copy-Item $sourceDb $targetDb -Force
+        foreach ($suffix in @("-wal", "-shm")) {
+            if (Test-Path "$sourceDb$suffix") {
+                Copy-Item "$sourceDb$suffix" "$targetDb$suffix" -Force
+            }
         }
     }
 }
@@ -120,6 +143,7 @@ New-Item -ItemType Directory -Force -Path $startMenuDir | Out-Null
 
 $scTray = $wsh.CreateShortcut((Join-Path $startMenuDir "飞牛同步 ARM64.lnk"))
 $scTray.TargetPath = $appExe
+$scTray.Arguments = "--data-dir `"$DataDir`" --port 18765"
 $scTray.WorkingDirectory = $InstallDir
 $scTray.IconLocation = $iconLoc
 $scTray.Description = "启动飞牛同步 ARM64 托盘后台服务"
@@ -143,6 +167,7 @@ if ($CreateDesktopShortcut) {
     $desktopDir = [Environment]::GetFolderPath("Desktop")
     $scDesk = $wsh.CreateShortcut((Join-Path $desktopDir "飞牛同步 ARM64.lnk"))
     $scDesk.TargetPath = $appExe
+    $scDesk.Arguments = "--data-dir `"$DataDir`" --port 18765"
     $scDesk.WorkingDirectory = $InstallDir
     $scDesk.IconLocation = $iconLoc
     $scDesk.Description = "飞牛同步 ARM64"

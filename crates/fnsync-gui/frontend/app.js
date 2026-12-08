@@ -2314,6 +2314,29 @@
     if (state.wizard) renderWizardModal();
   }
 
+  function normalizeWinPathCmp(p) {
+    return String(p || "")
+      .trim()
+      .replace(/\//g, "\\")
+      .replace(/\\+$/, "")
+      .toLowerCase();
+  }
+
+  function pathsOverlapWindows(a, b) {
+    const na = normalizeWinPathCmp(a);
+    const nb = normalizeWinPathCmp(b);
+    if (!na || !nb) return false;
+    if (na === nb) return true;
+    return na.startsWith(`${nb}\\`) || nb.startsWith(`${na}\\`);
+  }
+
+  function normalizeNasPathCmp(p) {
+    return String(p || "")
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "");
+  }
+
   async function submitCreateTask() {
     const w = state.wizard;
     if (!w) return;
@@ -2332,6 +2355,21 @@
     }
     if (!nasPath || nasPath === "/") {
       w.error = "请选择 NAS 目标目录";
+      renderWizardModal();
+      return;
+    }
+    const overlapTask = (state.tasks || []).find((t) => pathsOverlapWindows(pcPath, t.pc_path));
+    if (overlapTask) {
+      w.error = `本地文件夹与已有任务「${overlapTask.name}」（${overlapTask.pc_path}）重叠，请选择其他目录`;
+      renderWizardModal();
+      return;
+    }
+    const targetNas = normalizeNasPathCmp(nasPath);
+    const dupNasTask = (state.tasks || []).find(
+      (t) => t.nas_acc_id === w.nas_acc_id && normalizeNasPathCmp(t.nas_path) === targetNas
+    );
+    if (dupNasTask) {
+      w.error = `NAS 目录已绑定到已有任务「${dupNasTask.name}」（${dupNasTask.nas_path}），请选择其他目录`;
       renderWizardModal();
       return;
     }

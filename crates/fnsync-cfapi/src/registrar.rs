@@ -461,6 +461,19 @@ pub fn register_sync_root(cfg: &SyncRootConfig) -> CfResult<RegisterResult> {
         .cast()
         .map_err(|e| CfError::from_windows_error("StorageFolder::cast<IStorageFolder>", e))?;
 
+    if let Ok(existing) = StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder_iface) {
+        if let Ok(existing_id_h) = existing.Id() {
+            let existing_id = existing_id_h.to_string_lossy();
+            if sync_root_id_conflicts(&existing_id, &cfg.sync_root_id) {
+                return Err(CfError::InvalidArgument(format!(
+                    "Sync root path '{}' is already registered under sync root '{}'",
+                    cfg.sync_root_path.display(),
+                    existing_id
+                )));
+            }
+        }
+    }
+
     let info = StorageProviderSyncRootInfo::new()
         .map_err(|e| CfError::from_windows_error("StorageProviderSyncRootInfo::new", e))?;
 
@@ -589,6 +602,12 @@ pub fn provider_id_string() -> &'static str {
     PROVIDER_ID_STR
 }
 
+fn sync_root_id_conflicts(existing_id: &str, target_id: &str) -> bool {
+    let existing = existing_id.trim();
+    let target = target_id.trim();
+    !existing.is_empty() && !existing.eq_ignore_ascii_case(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,5 +641,12 @@ mod tests {
             custom.resolved_icon_path().to_string_lossy(),
             r"D:\Custom\assets\provider.ico"
         );
+    }
+
+    #[test]
+    fn sync_root_id_conflict_detects_different_registration() {
+        assert!(!sync_root_id_conflicts("FnSync!Task-3", "fnsync!task-3"));
+        assert!(!sync_root_id_conflicts("", "FnSync!Task-4"));
+        assert!(sync_root_id_conflicts("FnSync!Task-3", "FnSync!Task-4"));
     }
 }

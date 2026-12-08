@@ -1476,6 +1476,53 @@ struct CreateTaskRequest {
     paused: bool,
 }
 
+fn normalize_nas_path_for_dup_check(path: &str) -> String {
+    let norm = path.trim().replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() && norm.starts_with('/') {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn validate_task_paths_unique(
+    tasks: &[Task],
+    exclude_task_id: Option<i64>,
+    nas_acc_id: i64,
+    pc_path: &str,
+    nas_path: &str,
+) -> Result<(), ApiError> {
+    let target_nas = normalize_nas_path_for_dup_check(nas_path);
+    for other in tasks {
+        if Some(other.id) == exclude_task_id {
+            continue;
+        }
+        if fnsync_core::engine::paths_overlap_windows(pc_path, &other.pc_path) {
+            return Err(ApiError::conflict(
+                "path_overlap",
+                format!(
+                    "本地文件夹 '{}' 与已有同步任务「{}」('{}') 重叠，请选择其他目录",
+                    pc_path, other.name, other.pc_path
+                ),
+            ));
+        }
+        if other.nas_acc_id == nas_acc_id
+            && !target_nas.is_empty()
+            && normalize_nas_path_for_dup_check(&other.nas_path) == target_nas
+        {
+            return Err(ApiError::conflict(
+                "nas_path_duplicate",
+                format!(
+                    "NAS 目录 '{}' 已绑定到同步任务「{}」",
+                    nas_path, other.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn post_task(
     State(state): State<AppState>,
     Json(req): Json<CreateTaskRequest>,
@@ -1496,6 +1543,15 @@ async fn post_task(
     let mut rule = req.filter_rule.unwrap_or_default();
     rule.validate_and_normalize()
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let existing_tasks = state.store.get_all_tasks().map_err(ApiError::from_core)?;
+    validate_task_paths_unique(
+        &existing_tasks,
+        None,
+        acc.id,
+        req.pc_path.trim(),
+        req.nas_path.trim(),
+    )?;
 
     let open_cloud = req.open_cloud && req.mode.supports_open_cloud();
     let initial_status = if req.paused {
@@ -1570,6 +1626,15 @@ async fn put_task(
         .get_task(id)
         .map_err(ApiError::from_core)?
         .ok_or_else(|| ApiError::not_found(format!("task {id}")))?;
+
+    let all_tasks = state.store.get_all_tasks().map_err(ApiError::from_core)?;
+    validate_task_paths_unique(
+        &all_tasks,
+        Some(id),
+        existing.nas_acc_id,
+        &existing.pc_path,
+        &existing.nas_path,
+    )?;
 
     let mut rule = match req.filter_rule {
         Some(r) => r,
@@ -2571,6 +2636,129 @@ mod tests {
         let orphan = list.iter().find(|r| r["name"] == "orphan.txt").unwrap();
         assert!(orphan["local_path"].is_null());
 
+        state.shutdown_notify.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn post_task_rejects_overlapping_pc_path_and_duplicate_nas_path_with_409() {
+        let (dir, state, base) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        let acc_id = state
+            .store
+            .insert_nas_account(&NasAccountCreate {
+                nas_id: "machine-dup-test".into(),
+                uid: 1000,
+                nas_name: "TestNAS".into(),
+                address: "127.0.0.1:5667".into(),
+                username: "tester".into(),
+                conn_type: "ip".into(),
+                secret_data: String::new(),
+                long_token: "lt".into(),
+                token: "tk".into(),
+                failed_code: 0,
+                pub_key: String::new(),
+                secret: "sec".into(),
+                si: String::new(),
+                computer_name: "PC".into(),
+                fnos_version: String::new(),
+                cookie: String::new(),
+            })
+            .unwrap();
+        let music_dir = dir.path().join("Music");
+        let sub_dir = music_dir.join("Sub");
+        let other_local = dir.path().join("OtherLocal");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&other_local).unwrap();
+
+        state
+            .store
+            .create_task(&TaskEntryCreate {
+                name: "Music".into(),
+                address: "127.0.0.1:5667".into(),
+                conn_type: "ip".into(),
+                uuid: Uuid::new_v4().to_string(),
+                identifier: "id".into(),
+                mode: SyncMode::Bisynchronous,
+                nas_path: "/vol2/1000/sync/Music".into(),
+                pc_path: music_dir.to_string_lossy().into_owned(),
+                status: TaskStatus::Paused.as_i32(),
+                nas_acc_id: acc_id,
+                is_init_sync: 0,
+                filter_rule: FilterRule::default().to_db(),
+                open_cloud: false,
+            })
+            .unwrap();
+
+        // Exact duplicate local path -> 409 path_overlap
+        let resp_exact = client
+            .post(format!("{base}/api/tasks"))
+            .json(&json!({
+                "name": "DupExact",
+                "nas_acc_id": acc_id,
+                "mode": "bisynchronous",
+                "nas_path": "/vol2/1000/sync/Other",
+                "pc_path": music_dir.to_string_lossy().into_owned(),
+                "paused": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_exact.status(), reqwest::StatusCode::CONFLICT);
+        let body_exact: Value = resp_exact.json().await.unwrap();
+        assert_eq!(body_exact["error"], "path_overlap");
+
+        // Nested child local path -> 409 path_overlap
+        let resp_child = client
+            .post(format!("{base}/api/tasks"))
+            .json(&json!({
+                "name": "DupChild",
+                "nas_acc_id": acc_id,
+                "mode": "bisynchronous",
+                "nas_path": "/vol2/1000/sync/Other2",
+                "pc_path": sub_dir.to_string_lossy().into_owned(),
+                "paused": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_child.status(), reqwest::StatusCode::CONFLICT);
+
+        // Parent local path -> 409 path_overlap
+        let resp_parent = client
+            .post(format!("{base}/api/tasks"))
+            .json(&json!({
+                "name": "DupParent",
+                "nas_acc_id": acc_id,
+                "mode": "bisynchronous",
+                "nas_path": "/vol2/1000/sync/Other3",
+                "pc_path": dir.path().to_string_lossy().into_owned(),
+                "paused": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_parent.status(), reqwest::StatusCode::CONFLICT);
+
+        // Distinct local path + duplicate NAS path -> 409 nas_path_duplicate
+        let resp_nas = client
+            .post(format!("{base}/api/tasks"))
+            .json(&json!({
+                "name": "DupNas",
+                "nas_acc_id": acc_id,
+                "mode": "bisynchronous",
+                "nas_path": "/vol2/1000/sync/Music/",
+                "pc_path": other_local.to_string_lossy().into_owned(),
+                "paused": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_nas.status(), reqwest::StatusCode::CONFLICT);
+        let body_nas: Value = resp_nas.json().await.unwrap();
+        assert_eq!(body_nas["error"], "nas_path_duplicate");
+
+        assert_eq!(state.store.get_all_tasks().unwrap().len(), 1);
         state.shutdown_notify.notify_waiters();
     }
 }

@@ -288,6 +288,23 @@ impl SyncEngine {
             .await;
         let _ = self.store.update_task_status(task_id, TaskStatus::Init);
 
+        // Guard against overlapping local folders (cannot safely register/connect two SyncRoots
+        // or two independent watchers over the same or nested local folder).
+        for other in self.store.get_all_tasks()? {
+            if other.id == task_id || !paths_overlap_windows(&task.pc_path, &other.pc_path) {
+                continue;
+            }
+            let other_active = self.runtimes.read().await.contains_key(&other.id)
+                || (other.id < task_id && other.status != TaskStatus::Paused.as_i32());
+            if other_active {
+                self.set_task_errored(task_id, TaskStatus::Failed).await?;
+                return Err(CoreError::Constraint(format!(
+                    "local path '{}' overlaps existing task '{}' ('{}')",
+                    task.pc_path, other.name, other.pc_path
+                )));
+            }
+        }
+
         // Register & connect Cloud Files sync root if `open_cloud == 1`.
         if task.open_cloud != 0 && task.mode.supports_open_cloud() {
             self.cf_hook.register_sync_root(&task).await?;
@@ -1445,6 +1462,32 @@ impl SyncEngine {
             .clone()
             .ok_or_else(|| CoreError::InvalidState(format!("task {task_id} has no active NAS SyncClient")))
     }
+}
+
+/// Normalizes a Windows path for case-insensitive overlap comparison.
+fn normalize_windows_cmp_path(path: &str) -> String {
+    let replaced = path.trim().replace('/', "\\");
+    let trimmed = replaced.trim_end_matches('\\');
+    trimmed.to_ascii_lowercase()
+}
+
+/// Returns `true` if two local Windows paths are equal or one is a nested subfolder of the other.
+pub fn paths_overlap_windows(a: &str, b: &str) -> bool {
+    let na = normalize_windows_cmp_path(a);
+    let nb = normalize_windows_cmp_path(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    let a_child_of_b = na
+        .strip_prefix(&nb)
+        .is_some_and(|rest| rest.starts_with('\\'));
+    let b_child_of_a = nb
+        .strip_prefix(&na)
+        .is_some_and(|rest| rest.starts_with('\\'));
+    a_child_of_b || b_child_of_a
 }
 
 // ---------------------------------------------------------------------------
@@ -3502,5 +3545,14 @@ mod tests {
         assert_eq!(logs.total, 1);
         assert_eq!(logs.list[0].path, "gone.txt");
         assert_eq!(logs.list[0].status, 1);
+    }
+
+    #[test]
+    fn paths_overlap_windows_detects_exact_case_trailing_and_nested() {
+        assert!(paths_overlap_windows(r"C:\Users\Sunny\Music", r"c:/users/sunny/music\"));
+        assert!(paths_overlap_windows(r"C:\Users\Sunny\Music", r"C:\Users\Sunny\Music\Albums"));
+        assert!(paths_overlap_windows(r"C:\Users\Sunny\Music\Albums", r"C:\Users\Sunny\Music"));
+        assert!(!paths_overlap_windows(r"C:\Users\Sunny\Music", r"C:\Users\Sunny\Music2"));
+        assert!(!paths_overlap_windows("", r"C:\Users\Sunny\Music"));
     }
 }

@@ -48,6 +48,30 @@ fn main() {
     let config = RuntimeConfig::from_cli(cli);
     init_logging(Some(&config.log_path()));
 
+    std::panic::set_hook(Box::new(|info| {
+        let current = std::thread::current();
+        let thread_name = current.name().unwrap_or("unnamed");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        let bt = std::backtrace::Backtrace::force_capture();
+        tracing::error!(
+            thread = thread_name,
+            location = %location,
+            payload = %payload,
+            backtrace = %bt,
+            "unhandled panic captured"
+        );
+    }));
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(4)

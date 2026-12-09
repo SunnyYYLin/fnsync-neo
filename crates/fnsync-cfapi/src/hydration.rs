@@ -20,7 +20,8 @@ use windows::Win32::Storage::CloudFilters::{
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Shell::PropertiesSystem::{
-    IPropertyStore, SHGetPropertyStoreFromParsingName, GPS_READWRITE, PROPERTYKEY,
+    IPropertyStore, SHGetPropertyStoreFromParsingName, GETPROPERTYSTOREFLAGS, GPS_READWRITE,
+    GPS_VOLATILEPROPERTIESONLY, PROPERTYKEY,
 };
 use windows_core::{HRESULT, PROPVARIANT};
 
@@ -191,6 +192,12 @@ fn load_init_propvar_u64_vector() -> CfResult<FnInitPropVariantFromUInt64Vector>
     }
 }
 
+/// `GPS_READWRITE | GPS_VOLATILEPROPERTIESONLY` (`0x1002`): opens only the in-memory volatile
+/// Shell property store so `IPropertyStore::Commit` never invokes persistent in-file handlers
+/// (e.g. Office OLE2 `.xls`/`.doc`) or modifies file bytes / `LastWriteTime` on disk.
+pub const TRANSFER_PROGRESS_GPS_FLAGS: GETPROPERTYSTOREFLAGS =
+    GETPROPERTYSTOREFLAGS(GPS_READWRITE.0 | GPS_VOLATILEPROPERTIESONLY.0);
+
 /// Reports Explorer progress via `IPropertyStore` + `PKEY_StorageProviderTransferProgress` (`04` §4.3).
 pub struct ShellProgressReporter {
     path: PathBuf,
@@ -202,7 +209,8 @@ impl ShellProgressReporter {
         Self { path: path.into() }
     }
 
-    /// Writes `[completed, total]` to `PKEY_StorageProviderTransferProgress` (`GPS_READWRITE = 0x1002`).
+    /// Writes `[completed, total]` to `PKEY_StorageProviderTransferProgress`
+    /// (`GPS_READWRITE | GPS_VOLATILEPROPERTIESONLY = 0x1002`).
     pub fn set_transfer_progress(path: &Path, completed: u64, total: u64) -> CfResult<()> {
         let init_fn = load_init_propvar_u64_vector()?;
         let wide_path = str_to_wide_null(&to_win32_path_string(path));
@@ -220,7 +228,11 @@ impl ShellProgressReporter {
         let _guard = ComGuard(need_uninit);
 
         let store: IPropertyStore = unsafe {
-            SHGetPropertyStoreFromParsingName(PCWSTR(wide_path.as_ptr()), None, GPS_READWRITE)
+            SHGetPropertyStoreFromParsingName(
+                PCWSTR(wide_path.as_ptr()),
+                None,
+                TRANSFER_PROGRESS_GPS_FLAGS,
+            )
         }
         .map_err(|e| CfError::from_windows_error("SHGetPropertyStoreFromParsingName", e))?;
 
@@ -580,5 +592,47 @@ impl Drop for DemandWriter {
         if !self.finished {
             self.fail(STATUS_UNSUCCESSFUL);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_progress_gps_flags_matches_volatile_readwrite() {
+        assert_eq!(TRANSFER_PROGRESS_GPS_FLAGS.0, 0x1002);
+    }
+
+    #[test]
+    fn set_transfer_progress_never_mutates_file_content_or_mtime() {
+        let unique = format!(
+            "fnsync_cfapi_volatile_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.xls");
+
+        let mut content = vec![0u8; 512];
+        content[..8].copy_from_slice(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1");
+        std::fs::write(&path, &content).unwrap();
+
+        let meta_before = std::fs::metadata(&path).unwrap();
+        let mtime_before = meta_before.modified().unwrap();
+        let len_before = meta_before.len();
+
+        let _ = ShellProgressReporter::set_transfer_progress(&path, 128, 512);
+        let _ = ShellProgressReporter::set_transfer_progress(&path, 0, 0);
+
+        let meta_after = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta_after.len(), len_before);
+        assert_eq!(meta_after.modified().unwrap(), mtime_before);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1234,6 +1234,40 @@ impl SyncEngine {
                 if let Err(e) = self.cf_hook.mark_in_sync(local_path).await {
                     tracing::warn!(task_id, rel_path = %rel_path, error = %e, "mark_in_sync after hydrate non-fatal");
                 }
+                if outcome.server_version.is_some() || outcome.content_version.is_some() {
+                    let existing = self
+                        .store
+                        .get_base_version(&task.pc_path, &task.nas_path, &rel_path)?;
+                    let local_size = if start_offset == 0 && outcome.bytes_written > 0 {
+                        outcome.bytes_written as i64
+                    } else {
+                        existing
+                            .as_ref()
+                            .and_then(|b| b.local_size)
+                            .unwrap_or(expected_size as i64)
+                    };
+                    let bv = BaseVersionRecord {
+                        local_root: task.pc_path.clone(),
+                        remote_root: task.nas_path.clone(),
+                        local_path: local_path.to_string_lossy().into_owned(),
+                        remote_path: rel_path.clone(),
+                        server_version: outcome
+                            .server_version
+                            .or_else(|| existing.as_ref().map(|b| b.server_version))
+                            .unwrap_or(1),
+                        content_version: outcome
+                            .content_version
+                            .or_else(|| existing.as_ref().map(|b| b.content_version))
+                            .unwrap_or(1),
+                        local_size: Some(local_size),
+                        local_mtime: outcome
+                            .fmtime_secs
+                            .map(|v| v as i64)
+                            .or_else(|| existing.as_ref().and_then(|b| b.local_mtime)),
+                        updated_at: now_secs(),
+                    };
+                    self.store.upsert_base_version(&bv)?;
+                }
                 if let Some(node) = self.store.get_node_by_rel_path(task_id, &rel_path)? {
                     self.store.update_node_cf_state(
                         task_id,
@@ -2914,6 +2948,77 @@ async fn execute_three_way_action(
     }
 }
 
+async fn resolve_upload_conflict_keep_both(
+    ctx: &TaskExecCtx,
+    rel_path: &str,
+    local_path: &Path,
+    local_meta: &LocalEntryMeta,
+    meta: &TransferProgressMeta,
+    remote_meta: RemoteEntryMeta,
+    conflict_err: CoreError,
+) -> CoreResult<()> {
+    let task = &ctx.task;
+    let store = &ctx.store;
+    let status = &ctx.status;
+    let echo = &ctx.echo;
+
+    let conflict_rel = build_conflict_path(rel_path, "local", now_secs().max(0) as u64);
+    let conflict_local = PathBuf::from(&task.pc_path).join(conflict_rel.replace('/', "\\"));
+    echo.suppress(rel_path);
+    echo.suppress(&conflict_rel);
+
+    if let Err(rename_err) = tokio::fs::rename(local_path, &conflict_local).await {
+        tracing::warn!(
+            task_id = task.id,
+            rel_path = %rel_path,
+            conflict_rel = %conflict_rel,
+            error = %rename_err,
+            "conflict rename failed before remote download"
+        );
+        upsert_extended_transfer(
+            status,
+            meta,
+            local_meta.size,
+            None,
+            0,
+            conflict_err.to_sync_error_code(),
+        )
+        .await;
+        status.complete_item(task.id, local_meta.size, false).await;
+        let _ = record_action_log(
+            store,
+            status,
+            ActionLogParams {
+                task,
+                action_code: ActionCode::Upload,
+                is_dir: 0,
+                rel_path,
+                local_path,
+                err: Some(&conflict_err),
+            },
+        );
+        return Err(CoreError::Io(rename_err));
+    }
+
+    let is_dir = i32::from(conflict_local.is_dir());
+    let _ = record_action_log(
+        store,
+        status,
+        ActionLogParams {
+            task,
+            action_code: ActionCode::Rename,
+            is_dir,
+            rel_path: &conflict_rel,
+            local_path: &conflict_local,
+            err: None,
+        },
+    );
+    upsert_extended_transfer(status, meta, local_meta.size, Some(1.0), 1, 0).await;
+    status.complete_item(task.id, local_meta.size, true).await;
+
+    execute_download(ctx, rel_path, local_path, &remote_meta).await
+}
+
 async fn execute_upload(
     ctx: &TaskExecCtx,
     rel_path: &str,
@@ -2929,7 +3034,7 @@ async fn execute_upload(
     let client = &ctx.client;
     let echo = &ctx.echo;
 
-    let Some((_pg, _perm)) = dispatcher.dispatch_permit(task.id, rel_path, false).await? else {
+    let Some((pg, perm)) = dispatcher.dispatch_permit(task.id, rel_path, false).await? else {
         return Ok(());
     };
     let file_name = local_path
@@ -3048,15 +3153,29 @@ async fn execute_upload(
             status.complete_item(task.id, local_meta.size, true).await;
             Ok(())
         }
-        Ok(UploadOutcome::Conflict { .. }) => {
-            echo.suppress(rel_path);
-            let conflict_rel = build_conflict_path(rel_path, "local", now_secs().max(0) as u64);
-            let conflict_local = PathBuf::from(&task.pc_path).join(conflict_rel.replace('/', "\\"));
-            echo.suppress(&conflict_rel);
-            let _ = tokio::fs::rename(local_path, &conflict_local).await;
-            upsert_extended_transfer(status, &meta, local_meta.size, Some(1.0), 1, 0).await;
-            status.complete_item(task.id, local_meta.size, true).await;
-            Ok(())
+        Ok(UploadOutcome::Conflict { reason }) => {
+            // Release the upload dispatch permit before delegating to execute_download for the same path.
+            drop(pg);
+            drop(perm);
+            resolve_upload_conflict_keep_both(
+                ctx,
+                rel_path,
+                local_path,
+                local_meta,
+                &meta,
+                RemoteEntryMeta {
+                    is_dir: false,
+                    size: 0,
+                    mtime_secs: 0,
+                    version: None,
+                    deleted: false,
+                },
+                CoreError::Conflict {
+                    path: rel_path.to_string(),
+                    reason,
+                },
+            )
+            .await
         }
         Err(CoreError::SyncHttp { status: 406, message })
             if message.contains("checksum_eq=true") =>
@@ -3064,7 +3183,8 @@ async fn execute_upload(
             let ver = parse_kv_i64(&message, "server_version")
                 .or_else(|| base.map(|b| b.server_version))
                 .unwrap_or(1);
-            let cv = parse_kv_i64(&message, "content_version")
+            let cv = parse_kv_i64(&message, "server_content_version")
+                .or_else(|| parse_kv_i64(&message, "content_version"))
                 .unwrap_or_else(|| base.map(|b| b.content_version).unwrap_or(1));
             let bv = BaseVersionRecord {
                 local_root: task.pc_path.clone(),
@@ -3087,6 +3207,38 @@ async fn execute_upload(
             upsert_extended_transfer(status, &meta, local_meta.size, Some(1.0), 1, 0).await;
             status.complete_item(task.id, local_meta.size, true).await;
             Ok(())
+        }
+        Err(CoreError::SyncHttp { status: 406, message })
+            if task.mode == SyncMode::Bisynchronous && !message.contains("checksum_eq=true") =>
+        {
+            let server_file_size = parse_kv_i64(&message, "server_file_size")
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0);
+            let server_mtime = parse_kv_i64(&message, "server_version")
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0);
+            // Release the upload dispatch permit before delegating to execute_download for the same path.
+            drop(pg);
+            drop(perm);
+            resolve_upload_conflict_keep_both(
+                ctx,
+                rel_path,
+                local_path,
+                local_meta,
+                &meta,
+                RemoteEntryMeta {
+                    is_dir: false,
+                    size: server_file_size,
+                    mtime_secs: server_mtime,
+                    version: None,
+                    deleted: false,
+                },
+                CoreError::SyncHttp {
+                    status: 406,
+                    message,
+                },
+            )
+            .await
         }
         Err(e) => {
             upsert_extended_transfer(
@@ -3665,13 +3817,27 @@ fn find_task_for_path<'a>(tasks: &'a [Task], path: &Path) -> Option<&'a Task> {
 
 fn parse_kv_i64(message: &str, key: &str) -> Option<i64> {
     let prefix = format!("{key}=");
-    let idx = message.find(&prefix)?;
-    let rest = &message[idx + prefix.len()..];
-    let digits: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    digits.parse::<i64>().ok()
+    let bytes = message.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel_idx) = message[start..].find(&prefix) {
+        let idx = start + rel_idx;
+        let boundary_ok = idx == 0 || {
+            let prev = bytes[idx - 1];
+            !prev.is_ascii_alphanumeric() && prev != b'_'
+        };
+        if boundary_ok {
+            let rest = &message[idx + prefix.len()..];
+            let digits: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if let Ok(val) = digits.parse::<i64>() {
+                return Some(val);
+            }
+        }
+        start = idx + 1;
+    }
+    None
 }
 
 fn is_dir_hint(path: &Path) -> bool {
@@ -3699,6 +3865,10 @@ mod tests {
             parse_kv_i64("checksum_eq=true", "server_version"),
             None
         );
+        let msg = "server content version is newer: client_content_version=1795680632, server_content_version=1795680633, server_version=1795680632";
+        assert_eq!(parse_kv_i64(msg, "server_content_version"), Some(1795680633));
+        assert_eq!(parse_kv_i64(msg, "client_content_version"), Some(1795680632));
+        assert_eq!(parse_kv_i64(msg, "content_version"), None);
     }
 
     #[tokio::test]
@@ -4293,5 +4463,166 @@ mod tests {
             hook.ops.lock().unwrap().as_slice(),
             &["hydrate", "pin:Unspecified", "dehydrate"]
         );
+    }
+
+    #[tokio::test]
+    async fn execute_upload_406_conflict_renames_local_and_downloads_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos + 4);
+                    }
+                };
+                let Some(hdr_end) = header_end else {
+                    continue;
+                };
+                let hdr_text = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                let content_len = hdr_text
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < hdr_end + content_len {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let first_line = hdr_text.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /sync/genapply") {
+                    let body = "server content version is newer and was last written by another connection: client_content_version=1795680632, server_content_version=1795680633, client_version=None, server_version=1795680632, checksum_eq=false, client_file_size=12, server_file_size=11";
+                    let resp = format!(
+                        "HTTP/1.1 406 Not Acceptable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else if first_line.starts_with("POST /sync/gendiff") {
+                    let body = b"server-data";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nx-version: 1795680632\r\nx-sync-content-version: 1795680633\r\nx-fmtime: 1795680632\r\nx-origin-len: 11\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    sock.write_all(body).await.unwrap();
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sync_root = dir.path().join("SyncRoot");
+        std::fs::create_dir_all(&sync_root).unwrap();
+        let local_file = sync_root.join("exam.xls");
+        std::fs::write(&local_file, b"local-change").unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let task_id = store
+            .create_task(&TaskEntryCreate {
+                name: "Sync".into(),
+                address: addr.to_string(),
+                conn_type: "ip".into(),
+                uuid: "u406".into(),
+                identifier: "id406".into(),
+                mode: SyncMode::Bisynchronous,
+                nas_path: "/vol1/1000/Sync".into(),
+                pc_path: sync_root.to_string_lossy().into_owned(),
+                status: TaskStatus::Idle.as_i32(),
+                nas_acc_id: 1,
+                is_init_sync: 0,
+                filter_rule: ModelFilterRule::default().to_db(),
+                open_cloud: false,
+            })
+            .unwrap();
+        let task = store.get_task(task_id).unwrap().unwrap();
+
+        let cf_hook: Arc<dyn CloudFilesHook> = Arc::new(NoopCloudFilesHook);
+        let dispatcher = TaskDispatcher::new(2, PathTaskState::default(), TaskStateActor::default());
+        let status = StatusTracker::new();
+        let echo = EchoSuppressor::new(Duration::from_secs(2));
+        let client = SyncClient::new(
+            SyncClientConfig {
+                address: addr.to_string(),
+                tls: false,
+                danger_accept_invalid_certs: false,
+                watch_root: "/vol1/1000/Sync".into(),
+                conn_id: "c1".into(),
+                ops_hash: 1,
+                uid: 1000,
+                sync_mode: SyncMode::Bisynchronous,
+                session_id: None,
+                request_timeout: Duration::from_secs(5),
+            },
+            SharedSyncSession::new(
+                Arc::new(AeadCtx::pre_ecdh()),
+                "tok",
+                fnsync_proto::pb::ServerSettings::default_fallback(),
+                None,
+            ),
+            BandwidthControl::default(),
+        )
+        .unwrap();
+
+        let local_meta = LocalEntryMeta {
+            is_dir: false,
+            size: 12,
+            mtime_secs: 1796841000,
+            is_dehydrated_placeholder: false,
+        };
+        let ctx = TaskExecCtx {
+            store: store.clone(),
+            dispatcher,
+            status,
+            cf_hook,
+            task: task.clone(),
+            client,
+            echo,
+        };
+
+        execute_upload(&ctx, "exam.xls", &local_file, &local_meta, None)
+            .await
+            .unwrap();
+        let _ = srv.await;
+
+        assert_eq!(std::fs::read(&local_file).unwrap(), b"server-data");
+
+        let conflicts: Vec<_> = std::fs::read_dir(&sync_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("exam")
+                    && name.contains("Conflicted Copy")
+                    && name.contains("local")
+                    && name.ends_with(".xls")
+            })
+            .collect();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(std::fs::read(conflicts[0].path()).unwrap(), b"local-change");
+
+        let base = store
+            .get_base_version(&task.pc_path, &task.nas_path, "exam.xls")
+            .unwrap()
+            .expect("base version should be updated after 406 conflict resolution");
+        assert_eq!(base.server_version, 1795680632);
+        assert_eq!(base.content_version, 1795680633);
+        assert_eq!(base.local_size, Some(11));
     }
 }

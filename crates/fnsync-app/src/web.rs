@@ -19,14 +19,16 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use fnsync_core::filter::is_forbidden_drive_root;
 use fnsync_core::{
     normalize_direct_address, resolve_direct_target, settings_to_map, travel_folder_layer,
     CoreError, EngineEvent, LoginOutcome, LoginSuccess, NasAccountCreate, NasClient,
     NasClientConfig, Store, SyncEngine, TwoFactorChallenge,
 };
 use fnsync_proto::models::{
-    ConnType, FilterRule, FolderLayerInfo, GetLogsParams, GlobalTasksStatus, NasAccount,
-    SyncMode, SyncTotalStatus, Task, TaskEntryCreate, TaskEntryUpdate, TaskStatus, TrafficStat,
+    ConnType, FilterRule, FolderLayerInfo, GetLogsParams, GlobalTasksStatus, LockedFile,
+    NasAccount, SyncMode, SyncPrefer, SyncTotalStatus, Task, TaskEntryCreate, TaskEntryUpdate,
+    TaskStatus, TrafficStat,
 };
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
@@ -99,6 +101,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/system/info", get(get_system_info))
         .route("/api/system/quit", post(post_system_quit))
         .route("/api/status", get(get_status))
+        .route("/api/locked-files", get(get_locked_files))
         .route("/api/events", get(sse_events))
         .route("/api/login", post(post_login))
         .route("/api/login/verify-2fa", post(post_verify_2fa))
@@ -106,9 +109,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/accounts", get(get_accounts))
         .route("/api/accounts/oauth", post(post_accounts_oauth))
         .route("/api/accounts/:id/connection", put(put_account_connection))
+        .route(
+            "/api/accounts/:id/reload-tasks",
+            post(post_reload_account_tasks),
+        )
         .route("/api/nas/ls", get(get_nas_ls))
         .route("/api/nas/mkdir", post(post_nas_mkdir))
         .route("/api/local/ls", get(get_local_ls))
+        .route("/api/local/check-path", get(get_local_check_path))
         .route("/api/tasks", get(get_tasks).post(post_task))
         .route("/api/tasks/pause-all", post(post_pause_all))
         .route("/api/tasks/resume-all", post(post_resume_all))
@@ -414,11 +422,28 @@ pub fn status_label(s: SyncTotalStatus) -> &'static str {
         SyncTotalStatus::StatusError => "Status Error",
         SyncTotalStatus::Connecting => "Connecting",
         SyncTotalStatus::PermissionError => "Permission Error",
+        SyncTotalStatus::LockedWaiting => "Locked Waiting",
     }
 }
 
 async fn get_status(State(state): State<AppState>) -> Json<StatusSnapshot> {
     Json(build_status_snapshot(&state.engine).await)
+}
+
+async fn get_locked_files(State(state): State<AppState>) -> Json<Vec<LockedFile>> {
+    Json(state.engine.get_locked_files().await)
+}
+
+async fn post_reload_account_tasks(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let reloaded = state
+        .engine
+        .reload_account_tasks(id)
+        .await
+        .map_err(ApiError::from_core)?;
+    Ok(Json(json!({ "ok": true, "reloaded": reloaded })))
 }
 
 async fn sse_events(
@@ -1411,6 +1436,20 @@ async fn get_local_ls(Query(q): Query<LocalLsQuery>) -> Result<Json<Value>, ApiE
     Ok(Json(json!({ "path": raw, "parent": parent, "items": items })))
 }
 
+#[derive(Deserialize)]
+struct CheckPathQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    open_cloud: bool,
+}
+
+async fn get_local_check_path(Query(q): Query<CheckPathQuery>) -> Json<Value> {
+    Json(json!({
+        "forbidden_drive_root": is_forbidden_drive_root(&q.path, q.open_cloud),
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Tasks, Filter Rules & Selective Folder Sync
 // ---------------------------------------------------------------------------
@@ -1490,6 +1529,8 @@ struct CreateTaskRequest {
     #[serde(default)]
     open_cloud: bool,
     #[serde(default)]
+    open_mirror: bool,
+    #[serde(default)]
     filter_rule: Option<FilterRule>,
     #[serde(default)]
     excluded_folders: Option<Vec<String>>,
@@ -1554,6 +1595,11 @@ async fn post_task(
             "name, nas_path, and pc_path are required",
         ));
     }
+    if is_forbidden_drive_root(req.pc_path.trim(), req.open_cloud) {
+        return Err(ApiError::bad_request(
+            "请勿选择磁盘根目录作为同步目录",
+        ));
+    }
 
     let acc = state
         .store
@@ -1575,6 +1621,7 @@ async fn post_task(
     )?;
 
     let open_cloud = req.open_cloud && req.mode.supports_open_cloud();
+    let open_mirror = req.open_mirror && !req.mode.supports_open_cloud();
     let initial_status = if req.paused {
         TaskStatus::Paused.as_i32()
     } else {
@@ -1597,6 +1644,7 @@ async fn post_task(
             is_init_sync: 0,
             filter_rule: rule.to_db(),
             open_cloud,
+            open_mirror,
         })
         .map_err(ApiError::from_core)?;
 
@@ -1635,6 +1683,8 @@ struct UpdateTaskRequest {
     #[serde(default)]
     open_cloud: Option<bool>,
     #[serde(default)]
+    open_mirror: Option<bool>,
+    #[serde(default)]
     filter_rule: Option<FilterRule>,
     #[serde(default)]
     excluded_folders: Option<Vec<String>>,
@@ -1645,6 +1695,13 @@ async fn put_task(
     AxumPath(id): AxumPath<i64>,
     Json(req): Json<UpdateTaskRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    if state.engine.get_task_live_status(id).await == Some(TaskStatus::Syncing) {
+        return Err(ApiError::conflict(
+            "task_syncing",
+            "任务正在同步，请先暂停任务再修改设置",
+        ));
+    }
+
     let existing = state
         .store
         .get_task(id)
@@ -1676,8 +1733,18 @@ async fn put_task(
     let effective_open_cloud = req
         .open_cloud
         .map(|oc| oc && req.mode.supports_open_cloud());
+    let effective_open_mirror = req
+        .open_mirror
+        .map(|m| m && !req.mode.supports_open_cloud());
+    let mirror_widened = existing.open_mirror == 0 && effective_open_mirror == Some(true);
 
-    if mode_changed {
+    if mode_changed || mirror_widened {
+        tracing::info!(
+            task_id = id,
+            mode_changed,
+            mirror_widened,
+            "sync config changed; deletion propagation widened or mode changed, clearing baselines and re-merging as first sync"
+        );
         state
             .engine
             .clear_task_data(id)
@@ -1694,6 +1761,7 @@ async fn put_task(
                 mode: req.mode,
                 filter_rule: rule.to_db(),
                 open_cloud: effective_open_cloud,
+                open_mirror: effective_open_mirror,
             },
         )
         .map_err(ApiError::from_core)?;
@@ -2022,10 +2090,13 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(-1);
 
+    let sync_prefer = state.store.get_sync_prefer().unwrap_or_default();
+
     Ok(Json(json!({
         "settings": map,
         "upload_limit_kbps": upload_kbps,
         "download_limit_kbps": download_kbps,
+        "sync_prefer": sync_prefer.as_str(),
         "autostart": is_autostart_enabled(state.config.isolated),
         "isolated": state.config.isolated,
         "pipe_name": state.config.pipe_name,
@@ -2045,6 +2116,7 @@ struct UpdateSettingsRequest {
     log_save_size: Option<u64>,
     use_tls: Option<bool>,
     danger_accept_invalid_certs: Option<bool>,
+    sync_prefer: Option<String>,
 }
 
 async fn put_settings(
@@ -2115,6 +2187,15 @@ async fn put_settings(
         state
             .store
             .set_setting("danger_accept_invalid_certs", if insecure { "1" } else { "0" })
+            .map_err(ApiError::from_core)?;
+    }
+    if let Some(ref prefer_raw) = req.sync_prefer {
+        let prefer = prefer_raw
+            .parse::<SyncPrefer>()
+            .map_err(|_| ApiError::bad_request("sync_prefer must be 'remote' or 'local'"))?;
+        state
+            .store
+            .set_setting("sync_prefer", prefer.as_str())
             .map_err(ApiError::from_core)?;
     }
 
@@ -2638,6 +2719,7 @@ mod tests {
                 is_init_sync: 0,
                 filter_rule: FilterRule::default().to_db(),
                 open_cloud: false,
+                open_mirror: false,
             })
             .unwrap();
 
@@ -2745,6 +2827,7 @@ mod tests {
                 is_init_sync: 0,
                 filter_rule: FilterRule::default().to_db(),
                 open_cloud: false,
+                open_mirror: false,
             })
             .unwrap();
 
@@ -2957,5 +3040,69 @@ mod tests {
         assert_eq!(dup.status, StatusCode::CONFLICT);
         assert_eq!(dup.code, "nas_path_duplicate");
         assert_eq!(dup.message, "nas dir bound");
+    }
+
+    #[tokio::test]
+    async fn endpoints_026_check_path_locked_files_and_sync_prefer_work() {
+        let (_dir, state, base) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        let chk: Value = client
+            .get(format!("{base}/api/local/check-path?path=C:%5C&open_cloud=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(chk["forbidden_drive_root"], true);
+
+        let chk_ok: Value = client
+            .get(format!("{base}/api/local/check-path?path=C:%5CUsers%5CSunny%5CTest"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(chk_ok["forbidden_drive_root"], false);
+
+        let locked: Value = client
+            .get(format!("{base}/api/locked-files"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(locked, json!([]));
+
+        let set_res: Value = client
+            .put(format!("{base}/api/settings"))
+            .json(&json!({ "sync_prefer": "local" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(set_res["sync_prefer"], "local");
+
+        let bad_task = client
+            .post(format!("{base}/api/tasks"))
+            .json(&json!({
+                "name": "RootBad",
+                "nas_acc_id": 1,
+                "mode": "bisynchronous",
+                "nas_path": "/vol1/Sync",
+                "pc_path": "C:\\",
+                "paused": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_task.status(), StatusCode::BAD_REQUEST);
+
+        state.shutdown_notify.notify_waiters();
     }
 }

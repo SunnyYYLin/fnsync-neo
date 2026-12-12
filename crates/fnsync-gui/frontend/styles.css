@@ -346,6 +346,21 @@ button, input, select, textarea {
   gap: 8px;
 }
 
+.locked-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--warning-soft);
+  border: 1px solid rgba(221, 107, 32, 0.28);
+  color: var(--text-0);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 /* Route Body */
 .route-body {
   flex: 1;

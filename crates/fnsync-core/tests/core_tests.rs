@@ -59,6 +59,7 @@ fn default_task_create(nas_acc_id: i64, pc_path: &str, nas_path: &str, open_clou
         is_init_sync: 0,
         filter_rule: FilterRule::default().to_db(),
         open_cloud,
+        open_mirror: false,
     }
 }
 
@@ -172,6 +173,7 @@ fn sqlite_wal_schema_crud_and_atomic_commit() {
                     size_upper_bound: "1048576".to_string(),
                 },
                 open_cloud: Some(true),
+                open_mirror: None,
             },
         )
         .unwrap();

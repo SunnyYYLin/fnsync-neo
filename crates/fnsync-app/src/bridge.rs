@@ -1317,6 +1317,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             open_cloud: 1,
+            open_mirror: 0,
         }
     }
 

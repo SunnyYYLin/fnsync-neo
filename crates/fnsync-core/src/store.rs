@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fnsync_proto::models::{
     FileStatus, FilterRule, GetLogsParams, LogEntry, LogRow, NasAccount, NodeData, NodeType,
-    QueryLogsResponse, SystemTableEntry, Task, TaskEntryCreate, TaskEntryUpdate, TaskFilterRuleDb,
-    TaskStatus, ROOT_NODE_ID,
+    QueryLogsResponse, SyncPrefer, SystemTableEntry, Task, TaskEntryCreate, TaskEntryUpdate,
+    TaskFilterRuleDb, TaskStatus, ROOT_NODE_ID,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction};
 
@@ -288,7 +288,8 @@ impl Store {
                 is_init_sync INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
-                open_cloud INTEGER NOT NULL DEFAULT 0
+                open_cloud INTEGER NOT NULL DEFAULT 0,
+                open_mirror INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS task_filter_rules (
@@ -383,6 +384,7 @@ impl Store {
         // Idempotent upgrades for databases that originated from older schemas without new columns.
         ensure_column_exists(&tx, "nas_accounts", "cookie", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column_exists(&tx, "tasks", "open_cloud", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column_exists(&tx, "tasks", "open_mirror", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column_exists(&tx, "file_nodes", "content_version", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column_exists(&tx, "file_nodes", "cf_pin_state", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column_exists(&tx, "file_nodes", "cf_in_sync", "INTEGER NOT NULL DEFAULT 0")?;
@@ -471,6 +473,15 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// Reads the conflict winner preference (`system_table.sync_prefer`), defaulting to [`SyncPrefer::Remote`].
+    pub fn get_sync_prefer(&self) -> CoreResult<SyncPrefer> {
+        let raw = self.get_setting("sync_prefer")?;
+        Ok(raw
+            .as_deref()
+            .and_then(|v| v.parse::<SyncPrefer>().ok())
+            .unwrap_or(SyncPrefer::Remote))
     }
 
     // -----------------------------------------------------------------------
@@ -729,11 +740,13 @@ impl Store {
                 }
             }
 
+            let open_cloud = input.mode.supports_open_cloud() && input.open_cloud;
+            let open_mirror = !input.mode.supports_open_cloud() && input.open_mirror;
             tx.execute(
                 "INSERT INTO tasks (
                     nas_acc_id, name, address, conn_type, uuid, identifier, mode,
-                    nas_path, pc_path, status, is_init_sync, created_at, updated_at, open_cloud
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    nas_path, pc_path, status, is_init_sync, created_at, updated_at, open_cloud, open_mirror
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     input.nas_acc_id,
                     input.name,
@@ -748,7 +761,8 @@ impl Store {
                     input.is_init_sync,
                     now_ms,
                     now_ms,
-                    i32::from(input.open_cloud),
+                    i32::from(open_cloud),
+                    i32::from(open_mirror),
                 ],
             )?;
             let task_id = tx.last_insert_rowid();
@@ -809,7 +823,7 @@ impl Store {
         let row = conn
             .query_row(
                 "SELECT id, nas_acc_id, name, address, conn_type, uuid, identifier, mode,
-                        nas_path, pc_path, status, is_init_sync, created_at, updated_at, open_cloud
+                        nas_path, pc_path, status, is_init_sync, created_at, updated_at, open_cloud, open_mirror
                  FROM tasks WHERE id = ?1",
                 params![id],
                 map_task_row,
@@ -823,7 +837,7 @@ impl Store {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, nas_acc_id, name, address, conn_type, uuid, identifier, mode,
-                    nas_path, pc_path, status, is_init_sync, created_at, updated_at, open_cloud
+                    nas_path, pc_path, status, is_init_sync, created_at, updated_at, open_cloud, open_mirror
              FROM tasks ORDER BY id ASC",
         )?;
         let rows = stmt
@@ -845,7 +859,7 @@ impl Store {
         Ok(rows)
     }
 
-    /// Updates task name, mode, filter rule, and optional `open_cloud` flag.
+    /// Updates task name, mode, filter rule, and optional `open_cloud` / `open_mirror` flags.
     pub fn update_task(&self, id: i64, update: &TaskEntryUpdate) -> CoreResult<()> {
         let now_ms = now_millis();
         let mut rule = FilterRule::from_db(&update.filter_rule);
@@ -853,23 +867,37 @@ impl Store {
         let db_rule = rule.to_db();
 
         self.with_transaction(|tx| {
-            let changed = if let Some(open_cloud) = update.open_cloud {
-                tx.execute(
-                    "UPDATE tasks SET name = ?1, mode = ?2, open_cloud = ?3, updated_at = ?4 WHERE id = ?5",
-                    params![
-                        update.name,
-                        update.mode.as_str(),
-                        i32::from(open_cloud),
-                        now_ms,
-                        id
-                    ],
-                )?
-            } else {
-                tx.execute(
-                    "UPDATE tasks SET name = ?1, mode = ?2, updated_at = ?3 WHERE id = ?4",
-                    params![update.name, update.mode.as_str(), now_ms, id],
-                )?
+            let existing: Option<(i32, i32)> = tx
+                .query_row(
+                    "SELECT open_cloud, open_mirror FROM tasks WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((cur_cloud, cur_mirror)) = existing else {
+                return Err(CoreError::NotFound(format!("task {id}")));
             };
+            let new_cloud = if update.mode.supports_open_cloud() {
+                update.open_cloud.map(i32::from).unwrap_or(cur_cloud)
+            } else {
+                0
+            };
+            let new_mirror = if !update.mode.supports_open_cloud() {
+                update.open_mirror.map(i32::from).unwrap_or(cur_mirror)
+            } else {
+                0
+            };
+            let changed = tx.execute(
+                "UPDATE tasks SET name = ?1, mode = ?2, open_cloud = ?3, open_mirror = ?4, updated_at = ?5 WHERE id = ?6",
+                params![
+                    update.name,
+                    update.mode.as_str(),
+                    new_cloud,
+                    new_mirror,
+                    now_ms,
+                    id
+                ],
+            )?;
             if changed == 0 {
                 return Err(CoreError::NotFound(format!("task {id}")));
             }
@@ -1885,24 +1913,23 @@ impl Store {
 
                 if table_exists(&src, "tasks")? {
                     let has_open_cloud = column_exists(&src, "tasks", "open_cloud")?;
-                    let sql = if has_open_cloud {
+                    let has_open_mirror = column_exists(&src, "tasks", "open_mirror")?;
+                    let cloud_expr = if has_open_cloud { "open_cloud" } else { "0" };
+                    let mirror_expr = if has_open_mirror { "open_mirror" } else { "0" };
+                    let sql = format!(
                         "SELECT id, nas_acc_id, name, address, conn_type, uuid, identifier, mode,
-                                nas_path, pc_path, status, is_init_sync, created_at, updated_at, open_cloud
+                                nas_path, pc_path, status, is_init_sync, created_at, updated_at, {cloud_expr}, {mirror_expr}
                          FROM tasks"
-                    } else {
-                        "SELECT id, nas_acc_id, name, address, conn_type, uuid, identifier, mode,
-                                nas_path, pc_path, status, is_init_sync, created_at, updated_at, 0
-                         FROM tasks"
-                    };
-                    let mut st = src.prepare(sql)?;
+                    );
+                    let mut st = src.prepare(&sql)?;
                     for row in st.query_map([], map_task_row)? {
                         let t = row?;
                         task_ids.push(t.id);
                         tx.execute(
                             "INSERT OR REPLACE INTO tasks (
                                 id, nas_acc_id, name, address, conn_type, uuid, identifier, mode,
-                                nas_path, pc_path, status, is_init_sync, created_at, updated_at, open_cloud
-                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                nas_path, pc_path, status, is_init_sync, created_at, updated_at, open_cloud, open_mirror
+                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                             params![
                                 t.id,
                                 t.nas_acc_id,
@@ -1919,6 +1946,7 @@ impl Store {
                                 t.created_at,
                                 t.updated_at,
                                 t.open_cloud,
+                                t.open_mirror,
                             ],
                         )?;
                         tx.execute(
@@ -2291,6 +2319,7 @@ fn map_task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
         open_cloud: r.get(14)?,
+        open_mirror: r.get(15)?,
     })
 }
 
@@ -2523,6 +2552,7 @@ mod tests {
             is_init_sync: 0,
             filter_rule: FilterRule::default().to_db(),
             open_cloud: false,
+            open_mirror: false,
         }
     }
 
@@ -2651,5 +2681,75 @@ mod tests {
         assert_eq!(deleted, 2);
         assert!(store.list_base_versions_for_root(lr1, rr1).unwrap().is_empty());
         assert_eq!(store.list_base_versions_for_root(lr2, rr2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn open_migrates_legacy_tasks_without_open_mirror_and_roundtrips_sync_prefer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE system_table (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE nas_accounts (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     nas_id TEXT NOT NULL, uid INTEGER NOT NULL, nas_name TEXT NOT NULL,
+                     address TEXT NOT NULL, username TEXT NOT NULL, conn_type TEXT NOT NULL,
+                     secret_data TEXT NOT NULL, long_token TEXT NOT NULL, token TEXT NOT NULL,
+                     failed_code INTEGER NOT NULL DEFAULT 0, pub_key TEXT NOT NULL,
+                     secret TEXT NOT NULL, si TEXT NOT NULL, computer_name TEXT NOT NULL,
+                     fnos_version TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE tasks (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     nas_acc_id INTEGER NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL,
+                     conn_type TEXT NOT NULL, uuid TEXT NOT NULL, identifier TEXT NOT NULL,
+                     mode TEXT NOT NULL, nas_path TEXT NOT NULL, pc_path TEXT NOT NULL,
+                     status INTEGER NOT NULL, is_init_sync INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                     open_cloud INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO tasks (nas_acc_id, name, address, conn_type, uuid, identifier, mode, nas_path, pc_path, status, is_init_sync, created_at, updated_at, open_cloud)
+                 VALUES (1, 'Legacy', '127.0.0.1:5667', 'ip', 'u', 'id', 'uploadonly', '/v/a', 'C:\\\\A', 4, 1, 1, 1, 0);",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let all = store.get_all_tasks().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].open_mirror, 0);
+
+        let acc_id = store.insert_nas_account(&sample_acc()).unwrap();
+        let mut create = sample_task(acc_id, "MirrorUp", r"C:\Sync\Up", "/vol1/1000/Up");
+        create.mode = SyncMode::UploadOnly;
+        create.open_cloud = true;
+        create.open_mirror = true;
+        let tid = store.create_task(&create).unwrap();
+        let created = store.get_task(tid).unwrap().unwrap();
+        assert_eq!(created.open_cloud, 0);
+        assert_eq!(created.open_mirror, 1);
+
+        store
+            .update_task(
+                tid,
+                &TaskEntryUpdate {
+                    name: "MirrorBisync".into(),
+                    mode: SyncMode::Bisynchronous,
+                    filter_rule: FilterRule::default().to_db(),
+                    open_cloud: Some(true),
+                    open_mirror: Some(true),
+                },
+            )
+            .unwrap();
+        let updated = store.get_task(tid).unwrap().unwrap();
+        assert_eq!(updated.open_cloud, 1);
+        assert_eq!(updated.open_mirror, 0);
+
+        assert_eq!(store.get_sync_prefer().unwrap(), SyncPrefer::Remote);
+        store.set_setting("sync_prefer", "local").unwrap();
+        assert_eq!(store.get_sync_prefer().unwrap(), SyncPrefer::Local);
     }
 }

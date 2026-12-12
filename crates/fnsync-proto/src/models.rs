@@ -36,6 +36,61 @@ macro_rules! impl_i32_enum_serde {
 // Sync & Connection Enums (01 §2.10, §4.1, §4.2)
 // ---------------------------------------------------------------------------
 
+/// Preferred conflict winner configured in `system_table.sync_prefer` (`0.2.6`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncPrefer {
+    /// Keep NAS version and rename local copy to a conflict file (`"remote"`, default).
+    #[default]
+    Remote,
+    /// Keep local version and overwrite NAS file (`"local"`).
+    Local,
+}
+
+impl SyncPrefer {
+    /// Canonical lowercase string stored in `system_table`.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Local => "local",
+        }
+    }
+}
+
+impl fmt::Display for SyncPrefer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SyncPrefer {
+    type Err = ProtoError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "remote" => Ok(Self::Remote),
+            "local" => Ok(Self::Local),
+            other => Err(ProtoError::InvalidEnumValue {
+                kind: "SyncPrefer",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
+/// File currently held open / locked by another process (`get_locked_files`, `0.2.6`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockedFile {
+    /// Owning task ID.
+    #[serde(default)]
+    pub task_id: i64,
+    /// Relative path inside sync root.
+    pub relative: String,
+    /// Whether the lock occurred while handling a conflict copy.
+    #[serde(default)]
+    pub conflict_copy: bool,
+}
+
 /// Task synchronization mode (`tasks.mode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -239,7 +294,7 @@ impl TryFrom<i32> for TaskStatus {
 
 impl_i32_enum_serde!(TaskStatus);
 
-/// Aggregated global tray/status indicator (`01` §4.2).
+/// Aggregated global tray/status indicator (`01` §4.2, `0.2.6`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum SyncTotalStatus {
@@ -261,11 +316,13 @@ pub enum SyncTotalStatus {
     Connecting = 8,
     /// Permission error (`9`).
     PermissionError = 9,
+    /// One or more files are locked by another application (`10`, `0.2.6`).
+    LockedWaiting = 10,
 }
 
 impl SyncTotalStatus {
     /// Computes aggregate status from [`GlobalTasksStatus`] using the exact frontend priority
-    /// order documented in `01-frontend-and-db.md` §4.2.
+    /// order documented in `01-frontend-and-db.md` §4.2 + `0.2.6` (`LockedWaiting`).
     pub const fn from_global_status(s: &GlobalTasksStatus) -> Self {
         if s.task_count == 0 {
             Self::NoTask
@@ -283,6 +340,8 @@ impl SyncTotalStatus {
             Self::SyncFailed
         } else if s.processing_count > 0 && s.execute_count > 0 {
             Self::Syncing
+        } else if s.locked_waiting_count > 0 {
+            Self::LockedWaiting
         } else if s.completed_count == s.execute_count {
             Self::Completed
         } else if s.sync_error_count > 0 {
@@ -307,6 +366,7 @@ impl TryFrom<i32> for SyncTotalStatus {
             7 => Ok(Self::StatusError),
             8 => Ok(Self::Connecting),
             9 => Ok(Self::PermissionError),
+            10 => Ok(Self::LockedWaiting),
             other => Err(ProtoError::InvalidEnumValue {
                 kind: "SyncTotalStatus",
                 value: other.to_string(),
@@ -1161,6 +1221,9 @@ pub struct Task {
     pub updated_at: i64,
     /// Windows/macOS Cloud Files on-demand sync flag (`0` / `1`).
     pub open_cloud: i32,
+    /// Mirror deletion propagation flag for one-way modes (`0` / `1`, `0.2.6`).
+    #[serde(default)]
+    pub open_mirror: i32,
 }
 
 /// Task creation input (`add_task`).
@@ -1192,6 +1255,9 @@ pub struct TaskEntryCreate {
     pub filter_rule: TaskFilterRuleDb,
     /// On-demand cloud files enabled.
     pub open_cloud: bool,
+    /// Mirror deletion propagation enabled for one-way modes (`0.2.6`).
+    #[serde(default)]
+    pub open_mirror: bool,
 }
 
 /// Task update payload (`update_task`).
@@ -1206,6 +1272,9 @@ pub struct TaskEntryUpdate {
     /// Optional 4th field (`open_cloud` / future extension; defaulted when omitted by JS).
     #[serde(default)]
     pub open_cloud: Option<bool>,
+    /// Optional mirror deletion flag (`open_mirror`, `0.2.6`).
+    #[serde(default)]
+    pub open_mirror: Option<bool>,
 }
 
 /// Aggregated status across tasks (`get_global_tasks_status` / `get_task_status_summary`).
@@ -1243,6 +1312,9 @@ pub struct GlobalTasksStatus {
     pub processing_file_count: u64,
     /// Total files completed.
     pub completed_file_count: u64,
+    /// Files currently waiting on external OS file lock (`0.2.6`).
+    #[serde(default)]
+    pub locked_waiting_count: usize,
 }
 
 /// Selective sync folder tree child-existence indicator.

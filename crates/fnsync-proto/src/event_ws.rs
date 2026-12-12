@@ -34,6 +34,12 @@ pub const EVENT_REGISTER_PATH: &str = "/sync/event/register";
 /// `x-ws-wire-format` header value selecting binary Protobuf framing.
 pub const WS_WIRE_FORMAT_PROTOBUF: &str = "protobuf";
 
+/// `x-session-mode` header value for detached WebSocket sessions (`0.2.6`).
+pub const SESSION_MODE_DETACHED_V1: &str = "detached-v1";
+
+/// `x-event-mode` header value for cursor pull mode (`0.2.6`).
+pub const EVENT_MODE_PULL_V1: &str = "pull-v1";
+
 /// Inclusive lower bound for `gensign` random nonce (`0x2710`).
 pub const GENSIGN_NONCE_MIN: u64 = 10_000;
 /// Exclusive upper bound for `gensign` random nonce (`0x5F5E100`).
@@ -295,7 +301,7 @@ impl AeadCtx {
     }
 }
 
-/// HTTP Upgrade headers for `WS /sync/event/register` (`03` §3.1).
+/// HTTP Upgrade headers for `WS /sync/event/register` (`03` §3.1 + `0.2.6`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WsUpgradeHeaders {
     /// `x-sessionid`
@@ -310,6 +316,10 @@ pub struct WsUpgradeHeaders {
     pub ws_wire_format: String,
     /// `x-client-version`
     pub client_version: String,
+    /// `x-session-mode` (`"detached-v1"`)
+    pub session_mode: Option<String>,
+    /// `x-client-app-version` (`"0.2.6"`)
+    pub client_app_version: Option<String>,
     /// Optional `Cookie: mode=relay` (only when relay mode is enabled; `None` for direct IP).
     pub cookie: Option<String>,
 }
@@ -357,13 +367,15 @@ impl WsUpgradeHeaders {
             client,
             ws_wire_format: WS_WIRE_FORMAT_PROTOBUF.to_string(),
             client_version: client_version.into(),
+            session_mode: Some(SESSION_MODE_DETACHED_V1.to_string()),
+            client_app_version: Some(crate::http_sync::CLIENT_APP_VERSION.to_string()),
             cookie: relay_mode.then(|| "mode=relay".to_string()),
         })
     }
 
     /// Returns ordered `(header_name, header_value)` pairs ready to attach to an HTTP Upgrade request.
     pub fn to_header_pairs(&self) -> Vec<(String, String)> {
-        let mut headers = Vec::with_capacity(7);
+        let mut headers = Vec::with_capacity(9);
         if let Some(cookie) = &self.cookie {
             headers.push(("Cookie".to_string(), cookie.clone()));
         }
@@ -379,6 +391,12 @@ impl WsUpgradeHeaders {
             "x-client-version".to_string(),
             self.client_version.clone(),
         ));
+        if let Some(session_mode) = &self.session_mode {
+            headers.push(("x-session-mode".to_string(), session_mode.clone()));
+        }
+        if let Some(app_ver) = &self.client_app_version {
+            headers.push(("x-client-app-version".to_string(), app_ver.clone()));
+        }
         headers
     }
 }

@@ -681,12 +681,13 @@ async fn atomic_replace_file(staging: &Path, target: &Path) -> CoreResult<()> {
         const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
         const ERROR_ACCESS_DENIED: i32 = 5;
         const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_CLOUD_FILE_UNSUCCESSFUL: i32 = 389;
         const BACKOFF_MS: [u64; 4] = [50, 100, 200, 400];
 
         let src_wide = Arc::new(to_wide_null(staging));
         let dst_wide = Arc::new(to_wide_null(target));
         let mut attempt = 0usize;
-        loop {
+        let move_err = loop {
             let src = Arc::clone(&src_wide);
             let dst = Arc::clone(&dst_wide);
             let res = tokio::task::spawn_blocking(move || {
@@ -719,9 +720,52 @@ async fn atomic_replace_file(staging: &Path, target: &Path) -> CoreResult<()> {
                     attempt += 1;
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
-                Err(err) => return Err(CoreError::Io(err)),
+                Err(err) => break err,
+            }
+        };
+
+        // Windows Cloud Files (`cldflt.sys`) can reject `MoveFileExW` replace over a placeholder
+        // with `ERROR_CLOUD_FILE_UNSUCCESSFUL (389)` or `ERROR_ACCESS_DENIED`. Fall back to
+        // overwriting/removing the target before cleaning up staging.
+        if matches!(
+            move_err.raw_os_error(),
+            Some(ERROR_CLOUD_FILE_UNSUCCESSFUL) | Some(ERROR_ACCESS_DENIED)
+        ) {
+            let staging_mtime = tokio::fs::metadata(staging)
+                .await
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(system_time_to_unix_secs);
+            if tokio::fs::copy(staging, target).await.is_ok() {
+                let _ = apply_remote_timestamps(target, staging_mtime);
+                let _ = tokio::fs::remove_file(staging).await;
+                return Ok(());
+            }
+            if target.exists() && tokio::fs::remove_file(target).await.is_ok() {
+                let src = Arc::clone(&src_wide);
+                let dst = Arc::clone(&dst_wide);
+                let retry_move = tokio::task::spawn_blocking(move || {
+                    let ok = unsafe {
+                        MoveFileExW(
+                            src.as_ptr(),
+                            dst.as_ptr(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                        )
+                    };
+                    if ok != 0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    }
+                })
+                .await
+                .map_err(|e| CoreError::InvalidState(format!("atomic replace join error: {e}")))?;
+                if retry_move.is_ok() {
+                    return Ok(());
+                }
             }
         }
+        Err(CoreError::Io(move_err))
     }
     #[cfg(not(windows))]
     {
@@ -749,6 +793,11 @@ fn apply_remote_timestamps(path: &Path, fmtime_secs: Option<u64>) -> CoreResult<
 
 fn system_time_to_unix_secs(st: SystemTime) -> Option<u64> {
     st.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+/// Returns `true` when `err` indicates an active OS file-sharing/range lock (`32` / `33`).
+pub fn is_file_locked_error(err: &CoreError) -> bool {
+    matches!(err, CoreError::Io(io_err) if is_transient_file_lock(io_err))
 }
 
 fn is_transient_file_lock(err: &std::io::Error) -> bool {

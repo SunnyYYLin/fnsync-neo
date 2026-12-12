@@ -63,7 +63,7 @@ impl EventWsConfig {
             danger_accept_invalid_certs: false,
             session_id: session_id.into(),
             conn_id: conn_id.into(),
-            client_version: env!("CARGO_PKG_VERSION").to_string(),
+            client_version: fnsync_proto::http_sync::CLIENT_SDK_VERSION.to_string(),
             heartbeat_min: Duration::from_secs(20),
             heartbeat_max: Duration::from_secs(60),
             rpc_timeout: Duration::from_secs(15),

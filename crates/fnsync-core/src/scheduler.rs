@@ -275,11 +275,12 @@ impl Default for PerTaskTracker {
     }
 }
 
-/// Aggregator for task statuses, active transfers (`ExtendedLog`), and broadcast UI events (`status_tracker.rs`).
+/// Aggregator for task statuses, active transfers (`ExtendedLog`), locked files, and broadcast UI events (`status_tracker.rs`).
 #[derive(Clone)]
 pub struct StatusTracker {
     tasks: Arc<RwLock<HashMap<i64, PerTaskTracker>>>,
     extended_logs: Arc<RwLock<HashMap<String, ExtendedLog>>>,
+    locked_files: Arc<RwLock<HashMap<(i64, String), fnsync_proto::models::LockedFile>>>,
     events_tx: broadcast::Sender<EngineEvent>,
 }
 
@@ -290,6 +291,7 @@ impl StatusTracker {
         Self {
             tasks: Arc::new(RwLock::new(HashMap::new())),
             extended_logs: Arc::new(RwLock::new(HashMap::new())),
+            locked_files: Arc::new(RwLock::new(HashMap::new())),
             events_tx,
         }
     }
@@ -386,6 +388,7 @@ impl StatusTracker {
     pub async fn remove_task_status(&self, task_id: i64) {
         self.tasks.write().await.remove(&task_id);
         self.clear_task_extended_logs(task_id).await;
+        self.clear_task_locked_files(task_id).await;
         let summary = self.global_status().await;
         let _ = self.events_tx.send(EngineEvent::GlobalStatusUpdated {
             total_status: SyncTotalStatus::from_global_status(&summary),
@@ -402,6 +405,57 @@ impl StatusTracker {
             }
         }
         self.clear_task_extended_logs(task_id).await;
+        self.clear_task_locked_files(task_id).await;
+    }
+
+    /// Marks `rel_path` as waiting on an OS file lock and broadcasts updated global status.
+    pub async fn mark_locked_file(&self, task_id: i64, rel_path: &str, conflict_copy: bool) {
+        {
+            let mut map = self.locked_files.write().await;
+            map.insert(
+                (task_id, rel_path.to_string()),
+                fnsync_proto::models::LockedFile {
+                    task_id,
+                    relative: rel_path.to_string(),
+                    conflict_copy,
+                },
+            );
+        }
+        let summary = self.global_status().await;
+        let _ = self.events_tx.send(EngineEvent::GlobalStatusUpdated {
+            total_status: SyncTotalStatus::from_global_status(&summary),
+            summary,
+        });
+    }
+
+    /// Clears a previously recorded file lock for `(task_id, rel_path)`.
+    pub async fn clear_locked_file(&self, task_id: i64, rel_path: &str) {
+        let removed = {
+            let mut map = self.locked_files.write().await;
+            map.remove(&(task_id, rel_path.to_string())).is_some()
+        };
+        if removed {
+            let summary = self.global_status().await;
+            let _ = self.events_tx.send(EngineEvent::GlobalStatusUpdated {
+                total_status: SyncTotalStatus::from_global_status(&summary),
+                summary,
+            });
+        }
+    }
+
+    /// Clears all file locks belonging to `task_id`.
+    pub async fn clear_task_locked_files(&self, task_id: i64) {
+        self.locked_files
+            .write()
+            .await
+            .retain(|(tid, _), _| *tid != task_id);
+    }
+
+    /// Returns all currently locked files waiting on external processes (`get_locked_files`).
+    pub async fn list_locked_files(&self) -> Vec<fnsync_proto::models::LockedFile> {
+        let mut items: Vec<_> = self.locked_files.read().await.values().cloned().collect();
+        items.sort_by(|a, b| a.task_id.cmp(&b.task_id).then_with(|| a.relative.cmp(&b.relative)));
+        items
     }
 
     /// Removes all active-transfer [`ExtendedLog`] entries belonging to `task_id`
@@ -448,11 +502,23 @@ impl StatusTracker {
 
     /// Computes per-task [`GlobalTasksStatus`] (`get_task_status_summary`, `01` §2.7).
     pub async fn task_summary(&self, task_id: i64) -> GlobalTasksStatus {
+        let locked_waiting_count = self
+            .locked_files
+            .read()
+            .await
+            .keys()
+            .filter(|(tid, _)| *tid == task_id)
+            .count();
         let map = self.tasks.read().await;
         match map.get(&task_id) {
-            Some(t) => aggregate_single(t),
+            Some(t) => {
+                let mut out = aggregate_single(t);
+                out.locked_waiting_count = locked_waiting_count;
+                out
+            }
             None => GlobalTasksStatus {
                 time: current_unix_secs(),
+                locked_waiting_count,
                 ..GlobalTasksStatus::default()
             },
         }
@@ -460,10 +526,12 @@ impl StatusTracker {
 
     /// Computes global [`GlobalTasksStatus`] across all tracked tasks (`01` §2.7 & §4.2).
     pub async fn global_status(&self) -> GlobalTasksStatus {
+        let locked_waiting_count = self.locked_files.read().await.len();
         let map = self.tasks.read().await;
         let mut out = GlobalTasksStatus {
             task_count: map.len() as u64,
             time: current_unix_secs(),
+            locked_waiting_count,
             ..GlobalTasksStatus::default()
         };
         for t in map.values() {
@@ -617,6 +685,18 @@ pub fn three_way_diff(
     mode: SyncMode,
     modify_missing_as_create: bool,
 ) -> ThreeWayAction {
+    three_way_diff_with_mirror(base, local, remote, mode, modify_missing_as_create, false)
+}
+
+/// Computes the 3-way diff decision with optional one-way mirror deletion propagation (`open_mirror`, `0.2.6`).
+pub fn three_way_diff_with_mirror(
+    base: Option<&BaseVersionRecord>,
+    local: Option<&LocalEntryMeta>,
+    remote: Option<&RemoteEntryMeta>,
+    mode: SyncMode,
+    modify_missing_as_create: bool,
+    open_mirror: bool,
+) -> ThreeWayAction {
     let remote_active = remote.filter(|r| !r.deleted);
 
     match (base, local, remote_active) {
@@ -656,7 +736,13 @@ pub fn three_way_diff(
                     ThreeWayAction::Download
                 }
             }
-            SyncMode::UploadOnly => ThreeWayAction::Noop, // uploadonly deletes on PC do not delete NAS (`01` §4.1)
+            SyncMode::UploadOnly => {
+                if open_mirror {
+                    ThreeWayAction::DeleteRemote
+                } else {
+                    ThreeWayAction::Noop
+                }
+            }
             SyncMode::Bisynchronous => {
                 let remote_changed = rem
                     .version
@@ -673,7 +759,13 @@ pub fn three_way_diff(
         // Base existed, remote disappeared, local still exists.
         (Some(_), Some(_), None) => match mode {
             SyncMode::UploadOnly => ThreeWayAction::Upload,
-            SyncMode::DownloadOnly => ThreeWayAction::Noop, // downloadonly deletes on NAS do not delete PC (`01` §4.1)
+            SyncMode::DownloadOnly => {
+                if open_mirror {
+                    ThreeWayAction::DeleteLocal
+                } else {
+                    ThreeWayAction::Noop
+                }
+            }
             SyncMode::Bisynchronous => ThreeWayAction::DeleteLocal,
         },
 
@@ -915,5 +1007,50 @@ mod tests {
         std::thread::spawn(move || drop(guard)).join().unwrap();
         assert!(!state.is_active(1, "docs/a.txt").await);
         assert!(state.try_acquire(1, "docs/a.txt").await.is_some());
+    }
+
+    #[test]
+    fn three_way_diff_respects_open_mirror_on_one_way_tasks() {
+        let base = BaseVersionRecord {
+            local_root: r"C:\Sync".into(),
+            remote_root: "/vol1/Sync".into(),
+            local_path: r"C:\Sync\a.txt".into(),
+            remote_path: "a.txt".into(),
+            server_version: 10,
+            content_version: 2,
+            local_size: Some(5),
+            local_mtime: Some(100),
+            updated_at: 100,
+        };
+        let loc = LocalEntryMeta {
+            is_dir: false,
+            size: 5,
+            mtime_secs: 100,
+            is_dehydrated_placeholder: false,
+        };
+        let rem = RemoteEntryMeta {
+            is_dir: false,
+            size: 5,
+            mtime_secs: 100,
+            version: Some(10),
+            deleted: false,
+        };
+
+        assert_eq!(
+            three_way_diff_with_mirror(Some(&base), None, Some(&rem), SyncMode::UploadOnly, false, false),
+            ThreeWayAction::Noop
+        );
+        assert_eq!(
+            three_way_diff_with_mirror(Some(&base), None, Some(&rem), SyncMode::UploadOnly, false, true),
+            ThreeWayAction::DeleteRemote
+        );
+        assert_eq!(
+            three_way_diff_with_mirror(Some(&base), Some(&loc), None, SyncMode::DownloadOnly, false, false),
+            ThreeWayAction::Noop
+        );
+        assert_eq!(
+            three_way_diff_with_mirror(Some(&base), Some(&loc), None, SyncMode::DownloadOnly, false, true),
+            ThreeWayAction::DeleteLocal
+        );
     }
 }

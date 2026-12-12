@@ -219,10 +219,18 @@ pub struct SyncResponseMeta {
     pub fmtime: Option<u64>,
     /// `x-content-offset` byte offset.
     pub content_offset: Option<u64>,
-    /// `x-content-len` returned slice length.
+    /// Returned chunk/diff byte length response header.
     pub content_len: Option<u64>,
-    /// `x-origin-len` full file length.
+    /// Original full file byte length (`x-origin-len`).
     pub origin_len: Option<u64>,
+    /// Sync epoch header (`x-sync-epoch`, `0.2.6`).
+    pub sync_epoch: Option<i64>,
+    /// Sync sequence ID header (`x-sync-id`, `0.2.6`).
+    pub sync_id: Option<i64>,
+    /// Server content hash header (`x-sync-content-hash`, `0.2.6`).
+    pub content_hash: Option<String>,
+    /// Conflict detail reason (`x-conflict-detail`, `0.2.6`).
+    pub conflict_detail: Option<String>,
 }
 
 impl SyncResponseMeta {
@@ -251,6 +259,10 @@ impl SyncResponseMeta {
             content_offset: get_u64(headers::X_CONTENT_OFFSET),
             content_len: get_u64(headers::X_CONTENT_LEN),
             origin_len: get_u64(headers::X_ORIGIN_LEN),
+            sync_epoch: get_i64(headers::X_SYNC_EPOCH),
+            sync_id: get_i64(headers::X_SYNC_ID),
+            content_hash: get_str(headers::X_SYNC_CONTENT_HASH),
+            conflict_detail: get_str(headers::X_CONFLICT_DETAIL),
         }
     }
 }
@@ -935,6 +947,43 @@ impl SyncClient {
             None => TravelDirAttr::default(),
         };
         Ok((meta, tree))
+    }
+
+    /// Route 8: `POST /sync/event/pull` — cursor-based remote event pull (`0.2.6`).
+    pub async fn event_pull(
+        &self,
+        remote_root: &str,
+        epoch: Option<i64>,
+        cursor: Option<i64>,
+        full: bool,
+    ) -> CoreResult<(SyncResponseMeta, Bytes)> {
+        let mut extra = vec![(headers::X_EVENT_FULL, full.to_string())];
+        if let Some(ep) = epoch {
+            extra.push((headers::X_EVENT_EPOCH, ep.to_string()));
+        }
+        if let Some(cur) = cursor {
+            extra.push((headers::X_EVENT_CURSOR, cur.to_string()));
+        }
+        let headers = self
+            .build_headers(SyncRoute::EventPull, remote_root, extra)
+            .await?;
+
+        let resp = self
+            .http
+            .post(self.route_url(SyncRoute::EventPull))
+            .headers(headers)
+            .body(Bytes::new())
+            .send()
+            .await?;
+        let status = resp.status();
+        let meta = SyncResponseMeta::from_headers(resp.headers());
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_http_error(status.as_u16(), body));
+        }
+        let raw = resp.bytes().await?;
+        self.bandwidth.meter.add_rx(raw.len() as u64);
+        Ok((meta, raw))
     }
 }
 

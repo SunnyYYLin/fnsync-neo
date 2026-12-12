@@ -28,8 +28,12 @@ pub const RSYNC_DELTA_MAGIC: u32 = 0x3602_7372;
 
 /// Minimum trimOS version required for Team Folder access (`01` §4.2, `03` §2.3).
 pub const TEAM_FOLDER_MIN_TRIM_VERSION: &str = "1.2.0";
-/// Minimum sync server version required for ACL-safe team path access (`03` §5.3).
+/// Minimum server version required for ACL-safe team path access (`03` §5.3).
 pub const ACL_MIN_SERVER_VERSION: &str = "0.20.8";
+/// Official `fnsync-rs` SDK protocol version string matching `0.2.6` (`x-client-version`).
+pub const CLIENT_SDK_VERSION: &str = "0.20.11";
+/// Official desktop app version string matching `0.2.6` (`x-client-app-version`).
+pub const CLIENT_APP_VERSION: &str = "0.2.6";
 
 /// Windows FILETIME ticks between `1601-01-01` and Unix epoch `1970-01-01`.
 pub const FILETIME_UNIX_EPOCH_DIFF: u64 = 116_444_736_000_000_000;
@@ -113,21 +117,70 @@ pub mod headers {
     pub const X_CONTENT_LEN: &str = "x-content-len";
     /// Original full file byte length response header.
     pub const X_ORIGIN_LEN: &str = "x-origin-len";
+    /// WebSocket / HTTP event mode header (`"pull-v1"`).
+    pub const X_EVENT_MODE: &str = "x-event-mode";
+    /// WebSocket session mode header (`"detached-v1"`).
+    pub const X_SESSION_MODE: &str = "x-session-mode";
+    /// Server event stream epoch (`event/pull`).
+    pub const X_EVENT_EPOCH: &str = "x-event-epoch";
+    /// Event pull cursor (`event/pull`).
+    pub const X_EVENT_CURSOR: &str = "x-event-cursor";
+    /// Full pull hint (`event/pull`).
+    pub const X_EVENT_FULL: &str = "x-event-full";
+    /// Sync conflict resolution protocol mode (`"base-v1"`).
+    pub const X_SYNC_CONFLICT_MODE: &str = "x-sync-conflict-mode";
+    /// Suppress remote overwrite (`0.2.6`).
+    pub const X_SYNC_NO_REPLACE: &str = "x-sync-no-replace";
+    /// Travel content filter hint (`0.2.6`).
+    pub const X_TRAVEL_CONTENT: &str = "x-travel-content";
+    /// Conflict rejection reason detail response header (`0.2.6`).
+    pub const X_CONFLICT_DETAIL: &str = "x-conflict-detail";
+    /// Sync epoch header (`0.2.6`).
+    pub const X_SYNC_EPOCH: &str = "x-sync-epoch";
+    /// Sync sequence ID header (`0.2.6`).
+    pub const X_SYNC_ID: &str = "x-sync-id";
+    /// Expected server base epoch (`0.2.6`).
+    pub const X_SYNC_BASE_EPOCH: &str = "x-sync-base-epoch";
+    /// Expected server base ID (`0.2.6`).
+    pub const X_SYNC_BASE_ID: &str = "x-sync-base-id";
+    /// Expected server base metadata size (`0.2.6`).
+    pub const X_SYNC_BASE_META_SIZE: &str = "x-sync-base-meta-size";
+    /// Expected server base mtime (`0.2.6`).
+    pub const X_SYNC_BASE_MTIME: &str = "x-sync-base-mtime";
+    /// Expected server base hash (`0.2.6`).
+    pub const X_SYNC_BASE_HASH: &str = "x-sync-base-hash";
+    /// Expected server base size (`0.2.6`).
+    pub const X_SYNC_BASE_SIZE: &str = "x-sync-base-size";
+    /// Content hash header (`0.2.6`).
+    pub const X_SYNC_CONTENT_HASH: &str = "x-sync-content-hash";
+    /// Target file length header (`0.2.6`).
+    pub const X_SYNC_TARGET_FILE_LEN: &str = "x-sync-target-file-len";
+    /// Client app version string (`"0.2.6"`).
+    pub const X_CLIENT_APP_VERSION: &str = "x-client-app-version";
+    /// Client device name (`0.2.6`).
+    pub const X_DEVICE_NAME: &str = "x-device-name";
+    /// Client device ID (`0.2.6`).
+    pub const X_DEVICE_ID: &str = "x-device-id";
+    /// NAS username (`0.2.6`).
+    pub const X_USERNAME: &str = "x-username";
+    /// Client LAN IP (`0.2.6`).
+    pub const X_LAN_IP: &str = "x-lan-ip";
 }
 
-/// Big-endian 4-byte `x-magic` constants indexed by route ordinal `0..=7` (`0x14261d170`).
-pub const SYNC_MAGIC_BE_TABLE: [[u8; 4]; 8] = [
-    [0x00, 0x00, 0x93, 0x86], // 0: /sync/gendiff  = 37766
-    [0x00, 0x08, 0x98, 0x86], // 1: /sync/gensign  = 563334
-    [0x00, 0x00, 0x78, 0x95], // 2: /sync/genapply = 30869
-    [0x00, 0x02, 0x19, 0x26], // 3: /sync/upload   = 137510
-    [0x00, 0x05, 0x87, 0x44], // 4: /sync/delete   = 362308
-    [0x00, 0x06, 0x19, 0x34], // 5: /sync/gendir   = 399668
-    [0x00, 0x31, 0x39, 0x67], // 6: /sync/rename   = 3225959
-    [0x00, 0x07, 0x19, 0x96], // 7: /sync/travel   = 465302
+/// Big-endian 4-byte `x-magic` constants indexed by route ordinal `0..=8` (`0x14261d170` / `0.2.6`).
+pub const SYNC_MAGIC_BE_TABLE: [[u8; 4]; 9] = [
+    [0x00, 0x00, 0x93, 0x86], // 0: /sync/gendiff     = 37766
+    [0x00, 0x08, 0x98, 0x86], // 1: /sync/gensign     = 563334
+    [0x00, 0x00, 0x78, 0x95], // 2: /sync/genapply    = 30869
+    [0x00, 0x02, 0x19, 0x26], // 3: /sync/upload      = 137510
+    [0x00, 0x05, 0x87, 0x44], // 4: /sync/delete      = 362308
+    [0x00, 0x06, 0x19, 0x34], // 5: /sync/gendir      = 399668
+    [0x00, 0x31, 0x39, 0x67], // 6: /sync/rename      = 3225959
+    [0x00, 0x07, 0x19, 0x96], // 7: /sync/travel      = 465302
+    [0x00, 0x07, 0x19, 0x97], // 8: /sync/event/pull  = 465303
 ];
 
-/// All 8 HTTP sync routes in `chanel.rs` (`03` §5.1).
+/// All 9 HTTP sync routes in `chanel.rs` (`03` §5.1 + `0.2.6` `/sync/event/pull`).
 ///
 /// Note: There is no `/sync/download` route; full-file downloads use [`SyncRoute::Upload`]
 /// (`GET /sync/upload`) and delta downloads use [`SyncRoute::GenDiff`] (`POST /sync/gendiff`).
@@ -150,11 +203,13 @@ pub enum SyncRoute {
     Rename = 6,
     /// `POST /sync/travel` (`x-magic = 465302`).
     Travel = 7,
+    /// `POST /sync/event/pull` (`x-magic = 465303`, `0.2.6`).
+    EventPull = 8,
 }
 
 impl SyncRoute {
-    /// All 8 routes in canonical `chanel::do_send` jump-table order (`0..=7`).
-    pub const ALL: [SyncRoute; 8] = [
+    /// All 9 routes in canonical `chanel::do_send` jump-table order (`0..=8`).
+    pub const ALL: [SyncRoute; 9] = [
         Self::GenDiff,
         Self::GenSign,
         Self::GenApply,
@@ -163,12 +218,18 @@ impl SyncRoute {
         Self::GenDir,
         Self::Rename,
         Self::Travel,
+        Self::EventPull,
     ];
 
     /// HTTP method string (`"GET"`, `"POST"`, or `"DELETE"`).
     pub const fn method(self) -> &'static str {
         match self {
-            Self::GenDiff | Self::GenSign | Self::GenApply | Self::Rename | Self::Travel => "POST",
+            Self::GenDiff
+            | Self::GenSign
+            | Self::GenApply
+            | Self::Rename
+            | Self::Travel
+            | Self::EventPull => "POST",
             Self::Upload | Self::GenDir => "GET",
             Self::Delete => "DELETE",
         }
@@ -185,6 +246,7 @@ impl SyncRoute {
             Self::GenDir => "/sync/gendir",
             Self::Rename => "/sync/rename",
             Self::Travel => "/sync/travel",
+            Self::EventPull => "/sync/event/pull",
         }
     }
 

@@ -284,6 +284,9 @@ fn protobuf_travel_tree_and_server_settings() {
     let settings = ServerSettings {
         schema_version: 2,
         modify_missing_as_create_default: Some(true),
+        server_token_keepalive: Some(true),
+        event_pull: Some(true),
+        session_detached: Some(true),
     };
     let header_b64 = settings.encode_header();
     assert_eq!(
@@ -295,6 +298,9 @@ fn protobuf_travel_tree_and_server_settings() {
         ServerSettings {
             schema_version: 1,
             modify_missing_as_create_default: None,
+            server_token_keepalive: None,
+            event_pull: None,
+            session_detached: None,
         }
     );
 }
@@ -454,10 +460,17 @@ fn event_ws_pre_ecdh_gensign_headers_and_ecdh_aead() {
     .unwrap();
     assert!(hdrs_direct.cookie.is_none());
     let pairs = hdrs_direct.to_header_pairs();
-    assert_eq!(pairs.len(), 6);
+    assert_eq!(pairs.len(), 8);
     assert!(pairs
         .iter()
         .any(|(k, v)| k == "x-ws-wire-format" && v == "protobuf"));
+    assert!(pairs
+        .iter()
+        .any(|(k, v)| k == "x-session-mode" && v == SESSION_MODE_DETACHED_V1));
+    assert!(pairs
+        .iter()
+        .any(|(k, v)| k == "x-client-app-version" && v == CLIENT_APP_VERSION));
+    assert!(!pairs.iter().any(|(k, _)| k == "x-event-mode"));
     assert!(!pairs.iter().any(|(k, _)| k == "Cookie"));
 
     let dec_sign = String::from_utf8(server_psk.decrypt_b64(&hdrs_direct.sign).unwrap()).unwrap();
@@ -531,6 +544,7 @@ fn http_sync_routes_magic_headers_checksum_and_fast_rsync() {
         (SyncRoute::GenDir, "GET", "/sync/gendir", 399_668),
         (SyncRoute::Rename, "POST", "/sync/rename", 3_225_959),
         (SyncRoute::Travel, "POST", "/sync/travel", 465_302),
+        (SyncRoute::EventPull, "POST", "/sync/event/pull", 465_303),
     ];
     for (idx, (route, method, path, magic)) in expected.into_iter().enumerate() {
         assert_eq!(SyncRoute::ALL[idx], route);
@@ -677,6 +691,16 @@ fn domain_models_enums_filter_cfapi_and_pipe_ipc() {
         SyncTotalStatus::from_global_status(&global),
         SyncTotalStatus::AccountError
     );
+    global.account_exception_count = 0;
+    global.execute_count = 2;
+    global.completed_count = 1;
+    global.locked_waiting_count = 1;
+    assert_eq!(
+        SyncTotalStatus::from_global_status(&global),
+        SyncTotalStatus::LockedWaiting
+    );
+    assert_eq!("local".parse::<SyncPrefer>().unwrap(), SyncPrefer::Local);
+    assert_eq!("remote".parse::<SyncPrefer>().unwrap(), SyncPrefer::Remote);
 
     // FilterRule defaults, DB round-trip, ~#0 sentinel, and validation
     let mut rule = DomainFilterRule::default();

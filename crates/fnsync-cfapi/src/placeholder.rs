@@ -408,6 +408,20 @@ pub fn menu_cfapi_action(cldapi: &CldApi, path: &Path, action: CfPinAction) -> C
     Ok(())
 }
 
+fn mark_handle_in_sync_with_fallback(cldapi: &CldApi, handle: HANDLE, flags: CF_UPDATE_FLAGS) -> CfResult<()> {
+    if cldapi
+        .update_placeholder(handle, None, None, None, flags)
+        .is_err()
+    {
+        cldapi.set_in_sync_state(
+            handle,
+            CF_IN_SYNC_STATE(CfInSyncState::InSync as i32),
+            CF_SET_IN_SYNC_FLAG_NONE,
+        )?;
+    }
+    Ok(())
+}
+
 /// Dehydrates a synced placeholder to free local disk space (`04` §4.4).
 pub fn dehydrate_placeholder(cldapi: &CldApi, path: &Path) -> CfResult<()> {
     {
@@ -415,11 +429,9 @@ pub fn dehydrate_placeholder(cldapi: &CldApi, path: &Path) -> CfResult<()> {
         let info = cldapi.get_placeholder_info(handle.raw())?;
 
         if info.modified_data_size > 0 && info.in_sync_state == CfInSyncState::InSync {
-            cldapi.update_placeholder(
+            mark_handle_in_sync_with_fallback(
+                cldapi,
                 handle.raw(),
-                None,
-                None,
-                None,
                 CF_UPDATE_FLAGS(UPDATE_FLAGS_MARK_IN_SYNC_PARTIAL),
             )?;
         }
@@ -473,22 +485,8 @@ pub fn sync_placeholder_state(cldapi: &CldApi, path: &Path) -> CfResult<()> {
         _ => {}
     }
 
-    if info.in_sync_state != CfInSyncState::InSync
-        && cldapi
-            .update_placeholder(
-                handle.raw(),
-                None,
-                None,
-                None,
-                CF_UPDATE_FLAG_MARK_IN_SYNC,
-            )
-            .is_err()
-    {
-        cldapi.set_in_sync_state(
-            handle.raw(),
-            CF_IN_SYNC_STATE(CfInSyncState::InSync as i32),
-            CF_SET_IN_SYNC_FLAG_NONE,
-        )?;
+    if info.in_sync_state != CfInSyncState::InSync {
+        mark_handle_in_sync_with_fallback(cldapi, handle.raw(), CF_UPDATE_FLAG_MARK_IN_SYNC)?;
     }
     Ok(())
 }
@@ -571,5 +569,13 @@ mod tests {
 
         let already = format!(r"\\?\{long_drive}");
         assert_eq!(to_win32_path_string(Path::new(&already)), already);
+    }
+
+    #[test]
+    fn update_flags_mark_in_sync_partial_matches_cfapi_bits() {
+        assert_eq!(
+            UPDATE_FLAGS_MARK_IN_SYNC_PARTIAL,
+            CF_UPDATE_FLAG_MARK_IN_SYNC.0 | CF_UPDATE_FLAG_ALLOW_PARTIAL.0
+        );
     }
 }

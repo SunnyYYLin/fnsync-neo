@@ -148,7 +148,7 @@ impl TrayBadge {
     fn from_total_status(s: SyncTotalStatus) -> Self {
         match s {
             SyncTotalStatus::Syncing | SyncTotalStatus::Connecting => Self::Syncing,
-            SyncTotalStatus::Paused => Self::Paused,
+            SyncTotalStatus::Paused | SyncTotalStatus::LockedWaiting => Self::Paused,
             SyncTotalStatus::AccountError
             | SyncTotalStatus::SyncFailed
             | SyncTotalStatus::StatusError

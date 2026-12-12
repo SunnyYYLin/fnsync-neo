@@ -559,6 +559,15 @@ pub struct ServerSettings {
     /// Whether missing-base modify events should default to create (client fallback: `None`).
     #[prost(bool, optional, tag = "2")]
     pub modify_missing_as_create_default: Option<bool>,
+    /// Whether server supports token keepalive (`0.2.6`).
+    #[prost(bool, optional, tag = "3")]
+    pub server_token_keepalive: Option<bool>,
+    /// Whether server supports `POST /sync/event/pull` cursor mode (`0.2.6`).
+    #[prost(bool, optional, tag = "4")]
+    pub event_pull: Option<bool>,
+    /// Whether server supports detached WebSocket sessions (`0.2.6`).
+    #[prost(bool, optional, tag = "5")]
+    pub session_detached: Option<bool>,
 }
 
 impl ServerSettings {
@@ -567,6 +576,9 @@ impl ServerSettings {
         Self {
             schema_version: 1,
             modify_missing_as_create_default: None,
+            server_token_keepalive: None,
+            event_pull: None,
+            session_detached: None,
         }
     }
 

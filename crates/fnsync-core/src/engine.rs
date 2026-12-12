@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use fnsync_proto::http_sync::{
-    compute_ops_hash_normalized, normalize_slashes, TravelType,
+    compute_ops_hash_normalized, normalize_slashes, TravelType, CLIENT_SDK_VERSION,
 };
 use fnsync_proto::models::{
     ActionCode, CfInSyncState, CfPinAction, CfPinState, ConnType, ExtendedLog, FileStatus,
-    FilterRule, GlobalTasksStatus, LogEntry, MenuCommand, MenuStates, NodeData, NodeType,
-    SyncMode, SyncTotalStatus, Task, TaskStatus, TrafficStat, ROOT_NODE_ID,
+    FilterRule, GlobalTasksStatus, LockedFile, LogEntry, MenuCommand, MenuStates, NodeData,
+    NodeType, SyncMode, SyncPrefer, SyncTotalStatus, Task, TaskStatus, TrafficStat, ROOT_NODE_ID,
 };
 use fnsync_proto::pb::{
     pb_file_event, CtlAddWatch, CtlDelWatch, CtlFilterRuleChange, MsgNasEvent, SyncDirection,
@@ -34,15 +34,15 @@ use crate::hooks::{
 };
 use crate::nas_client::{NasClient, NasClientConfig};
 use crate::scheduler::{
-    three_way_diff, EngineEvent, LocalEntryMeta, NetworkRecovery, PathTaskState, RemoteEntryMeta,
-    StatusTracker, TaskDispatcher, TaskRunState, TaskStateActor, ThreeWayAction,
+    three_way_diff_with_mirror, EngineEvent, LocalEntryMeta, NetworkRecovery, PathTaskState,
+    RemoteEntryMeta, StatusTracker, TaskDispatcher, TaskRunState, TaskStateActor, ThreeWayAction,
 };
 use crate::store::{now_millis, now_secs, BaseVersionRecord, FileNodeRecord, Store};
 use crate::sync_client::{BandwidthControl, SyncClient, SyncClientConfig};
 use crate::transfer::{
     delete_remote, download_to_file, ensure_remote_dir_chain, hydrate_response_to_sink,
-    rename_remote, travel_tree_flat, upload_file, upload_file_with_progress, DownloadOptions,
-    DownloadOutcome, UploadOptions, UploadOutcome,
+    is_file_locked_error, rename_remote, travel_tree_flat, upload_file,
+    upload_file_with_progress, DownloadOptions, DownloadOutcome, UploadOptions, UploadOutcome,
 };
 use crate::watcher::{EchoSuppressor, FsWatcher, FsWatcherConfig, LocalFsEvent};
 
@@ -68,7 +68,7 @@ impl Default for SyncEngineConfig {
             danger_accept_invalid_certs: false,
             use_tls: true,
             watcher: FsWatcherConfig::default(),
-            client_version: env!("CARGO_PKG_VERSION").to_string(),
+            client_version: CLIENT_SDK_VERSION.to_string(),
         }
     }
 }
@@ -222,6 +222,11 @@ impl SyncEngine {
     /// Returns active in-progress transfers (`get_extended_logs`).
     pub async fn get_extended_logs(&self) -> Vec<ExtendedLog> {
         self.status.get_extended_logs().await
+    }
+
+    /// Returns files currently waiting on OS file locks (`get_locked_files`, `0.2.6`).
+    pub async fn get_locked_files(&self) -> Vec<LockedFile> {
+        self.status.list_locked_files().await
     }
 
     /// Starts all persisted non-paused tasks on startup.
@@ -380,6 +385,7 @@ impl SyncEngine {
         // is never held across long network/disk traversals (`H1` deadlock & startup starvation fix).
         let mut nas_rx_opt = None;
         let mut initial_reconcile_ctx: Option<(SyncClient, bool, bool, i64)> = None;
+        let mut schedule_initial_reconnect = false;
         if let Some(mut acc) = self.store.get_nas_account_by_id(task.nas_acc_id)? {
             let mut refreshed_token = false;
             let connect_res = match self.connect_task_transport(&task, &acc, &filter).await {
@@ -433,6 +439,9 @@ impl SyncEngine {
                 }
                 Err(e) => {
                     tracing::warn!(task_id, "NAS transport connect failed: {e}");
+                    if e.is_transient() {
+                        schedule_initial_reconnect = true;
+                    }
                     self.set_task_error_from(task_id, acc.id, &e).await?;
                 }
             }
@@ -459,8 +468,9 @@ impl SyncEngine {
         let worker = tokio::spawn(async move {
             let _watcher_guard = watcher;
             let mut nas_rx = nas_rx_opt;
-            let mut reconnect_deadline: Option<tokio::time::Instant> = None;
-            let mut recovery_attempt = 0u32;
+            let mut recovery_attempt = if schedule_initial_reconnect { 1u32 } else { 0u32 };
+            let mut reconnect_deadline: Option<tokio::time::Instant> = schedule_initial_reconnect
+                .then(|| tokio::time::Instant::now() + recovery.backoff_delay(1));
 
             if let Some((init_client, modify_missing_as_create, refreshed_token, acc_id)) =
                 initial_reconcile_ctx
@@ -495,6 +505,27 @@ impl SyncEngine {
                         let _ = store.update_task_status(task_clone.id, TaskStatus::Completed);
                     }
                     Err(CoreError::Cancelled(_)) if *shutdown_rx.borrow_and_update() => return,
+                    Err(e) if e.is_transient() => {
+                        tracing::warn!(
+                            task_id = task_clone.id,
+                            error = %e,
+                            "initial reconcile failed transiently; scheduling reconnect recovery"
+                        );
+                        nas_rx = None;
+                        recovery_attempt = recovery_attempt.saturating_add(1);
+                        reconnect_deadline = Some(
+                            tokio::time::Instant::now() + recovery.backoff_delay(recovery_attempt),
+                        );
+                        set_task_error_from_parts(
+                            &task_state,
+                            &status,
+                            &store,
+                            task_clone.id,
+                            acc_id,
+                            &e,
+                        )
+                        .await;
+                    }
                     Err(e) => {
                         tracing::warn!(task_id = task_clone.id, "initial reconcile error: {e}");
                         set_task_error_from_parts(
@@ -700,7 +731,7 @@ impl SyncEngine {
                             None => std::future::pending::<()>().await,
                         }
                     } => {
-                        if !task_state.is_running(task_clone.id).await {
+                        if !can_auto_reconnect(task_state.get_state(task_clone.id).await) {
                             recovery_attempt = recovery_attempt.saturating_add(1);
                             reconnect_deadline = Some(
                                 tokio::time::Instant::now() + recovery.backoff_delay(recovery_attempt),
@@ -783,6 +814,9 @@ impl SyncEngine {
                                         nas_rx = Some(new_rx);
                                         reconnect_deadline = None;
                                         recovery_attempt = 0;
+                                        task_state
+                                            .set_state(task_clone.id, TaskRunState::Running)
+                                            .await;
                                         status.emit(EngineEvent::NetworkStateChanged {
                                             task_id: task_clone.id,
                                             online: true,
@@ -826,11 +860,37 @@ impl SyncEngine {
                                                 status
                                                     .set_task_status(task_clone.id, TaskStatus::Completed)
                                                     .await;
+                                                let _ = store.update_task_status(
+                                                    task_clone.id,
+                                                    TaskStatus::Completed,
+                                                );
                                             }
                                             Err(CoreError::Cancelled(_))
                                                 if *shutdown_rx.borrow_and_update() =>
                                             {
                                                 break;
+                                            }
+                                            Err(e) if e.is_transient() => {
+                                                tracing::warn!(
+                                                    task_id = task_clone.id,
+                                                    error = %e,
+                                                    "post-reconnect reconcile failed transiently; scheduling retry"
+                                                );
+                                                nas_rx = None;
+                                                recovery_attempt = recovery_attempt.saturating_add(1);
+                                                reconnect_deadline = Some(
+                                                    tokio::time::Instant::now()
+                                                        + recovery.backoff_delay(recovery_attempt),
+                                                );
+                                                set_task_error_from_parts(
+                                                    &task_state,
+                                                    &status,
+                                                    &store,
+                                                    task_clone.id,
+                                                    acc.id,
+                                                    &e,
+                                                )
+                                                .await;
                                             }
                                             Err(e) => {
                                                 tracing::warn!(
@@ -992,6 +1052,19 @@ impl SyncEngine {
     pub async fn renew_task(&self, task_id: i64) -> CoreResult<()> {
         self.recovery.trigger_now();
         self.reload_task(task_id).await
+    }
+
+    /// Reloads all non-paused tasks belonging to `nas_acc_id` (`reload_account_tasks`, `0.2.6`).
+    pub async fn reload_account_tasks(&self, nas_acc_id: i64) -> CoreResult<usize> {
+        let tasks = self.store.get_all_tasks()?;
+        let mut reloaded = 0usize;
+        for t in tasks {
+            if t.nas_acc_id == nas_acc_id && t.status != TaskStatus::Paused.as_i32() {
+                self.reload_task(t.id).await?;
+                reloaded += 1;
+            }
+        }
+        Ok(reloaded)
     }
 
     /// Deletes a task, disconnects Cloud Files sync root if enabled, and removes persisted data (`delete_task`).
@@ -1672,6 +1745,14 @@ struct ReconcileParams<'a> {
     shutdown_rx: Option<&'a mut watch::Receiver<bool>>,
 }
 
+fn can_auto_reconnect(state: Option<TaskRunState>) -> bool {
+    matches!(
+        state,
+        Some(TaskRunState::Running)
+            | Some(TaskRunState::Errored(TaskStatus::Error | TaskStatus::Failed))
+    )
+}
+
 async fn set_task_error_from_parts(
     task_state: &TaskStateActor,
     status: &StatusTracker,
@@ -1928,12 +2009,13 @@ async fn reconcile_task_tree_with(
         let base = base_map.get(&rel);
         let local_meta = local_map.get(&rel);
         let remote_meta = remote_map.get(&rel);
-        let action = three_way_diff(
+        let action = three_way_diff_with_mirror(
             base,
             local_meta,
             remote_meta,
             task.mode,
             modify_missing_as_create,
+            task.open_mirror != 0,
         );
         match action {
             ThreeWayAction::DeleteRemote => delete_remote_count += 1,
@@ -2236,7 +2318,9 @@ async fn handle_local_event(ctx: &TaskExecCtx, pc_root: &Path, ev: LocalFsEvent)
             execute_upload(ctx, &rel_path, &full_path, &local_meta, base.as_ref()).await?;
         }
         LocalFsEvent::Remove { rel_path } => {
-            if task.mode == SyncMode::Bisynchronous {
+            if task.mode == SyncMode::Bisynchronous
+                || (task.mode == SyncMode::UploadOnly && task.open_mirror != 0)
+            {
                 let Some((_pg, _perm)) =
                     dispatcher.dispatch_permit(task.id, &rel_path, false).await?
                 else {
@@ -2463,7 +2547,9 @@ async fn handle_nas_event_batch(
                 execute_download(ctx, &rel, &local_path, &rem).await?;
             }
             pb_file_event::Event::Remove(r) => {
-                if task.mode != SyncMode::Bisynchronous {
+                let allow_local_delete = task.mode == SyncMode::Bisynchronous
+                    || (task.mode == SyncMode::DownloadOnly && task.open_mirror != 0);
+                if !allow_local_delete {
                     continue;
                 }
                 let Some(rel) = strip_watch_root(&norm_root, &r.path) else {
@@ -2920,6 +3006,13 @@ async fn execute_three_way_action(
             }
         }
         ThreeWayAction::ConflictKeepBoth => {
+            let sync_prefer = store.get_sync_prefer().unwrap_or(SyncPrefer::Remote);
+            if sync_prefer == SyncPrefer::Local {
+                if let Some(lm) = local_meta {
+                    execute_upload(ctx, rel_path, &local_path, lm, None).await?;
+                    return Ok(());
+                }
+            }
             let conflict_rel = build_conflict_path(rel_path, "local", now_secs().max(0) as u64);
             let conflict_local = pc_root.join(conflict_rel.replace('/', "\\"));
             echo.suppress(rel_path);
@@ -3061,7 +3154,7 @@ async fn execute_upload(
         make_throttled_progress_cb(status.clone(), Arc::clone(cf_hook), meta.clone());
 
     let remote_path = join_remote_path(&task.nas_path, rel_path);
-    let outcome = upload_file_with_progress(
+    let mut outcome = upload_file_with_progress(
         client,
         local_path,
         &remote_path,
@@ -3076,6 +3169,35 @@ async fn execute_upload(
     .await;
     progress_guard.finish().await;
 
+    let should_retry_local_overwrite = base.is_some()
+        && task.mode == SyncMode::Bisynchronous
+        && store.get_sync_prefer().unwrap_or(SyncPrefer::Remote) == SyncPrefer::Local
+        && match &outcome {
+            Ok(UploadOutcome::Conflict { .. }) => true,
+            Err(CoreError::SyncHttp { status: 406, message }) => {
+                !message.contains("checksum_eq=true")
+            }
+            _ => false,
+        };
+    if should_retry_local_overwrite {
+        let (retry_cb, retry_guard) =
+            make_throttled_progress_cb(status.clone(), Arc::clone(cf_hook), meta.clone());
+        outcome = upload_file_with_progress(
+            client,
+            local_path,
+            &remote_path,
+            UploadOptions {
+                sync_base_version: None,
+                path_generation: 0,
+                content_version: None,
+                use_rsync: false,
+            },
+            Some(retry_cb),
+        )
+        .await;
+        retry_guard.finish().await;
+    }
+
     if update_cf_progress {
         let _ = cf_hook.update_transfer_progress(local_path, 0, 0).await;
     }
@@ -3086,6 +3208,7 @@ async fn execute_upload(
             content_version,
             ..
         }) => {
+            status.clear_locked_file(task.id, rel_path).await;
             let ver = server_version
                 .unwrap_or_else(|| base.map(|b| b.server_version + 1).unwrap_or(1));
             let cv = content_version
@@ -3128,6 +3251,7 @@ async fn execute_upload(
             server_version,
             content_version,
         }) => {
+            status.clear_locked_file(task.id, rel_path).await;
             if let Some(ver) = server_version.or_else(|| base.map(|b| b.server_version)) {
                 let bv = BaseVersionRecord {
                     local_root: task.pc_path.clone(),
@@ -3241,6 +3365,9 @@ async fn execute_upload(
             .await
         }
         Err(e) => {
+            if is_file_locked_error(&e) {
+                status.mark_locked_file(task.id, rel_path, false).await;
+            }
             upsert_extended_transfer(
                 status,
                 &meta,
@@ -3331,6 +3458,7 @@ async fn execute_download(
 
     match res {
         Ok(outcome) => {
+            status.clear_locked_file(task.id, rel_path).await;
             let bv = BaseVersionRecord {
                 local_root: task.pc_path.clone(),
                 remote_root: task.nas_path.clone(),
@@ -3366,6 +3494,9 @@ async fn execute_download(
             Ok(())
         }
         Err(e) => {
+            if is_file_locked_error(&e) {
+                status.mark_locked_file(task.id, rel_path, false).await;
+            }
             upsert_extended_transfer(
                 status,
                 &meta,
@@ -3895,6 +4026,7 @@ mod tests {
                 is_init_sync: 0,
                 filter_rule: ModelFilterRule::default().to_db(),
                 open_cloud: true,
+                open_mirror: false,
             })
             .unwrap();
         let task = store.get_task(task_id).unwrap().unwrap();
@@ -3991,6 +4123,7 @@ mod tests {
                 is_init_sync: 0,
                 filter_rule: ModelFilterRule::default().to_db(),
                 open_cloud: false,
+                open_mirror: false,
             })
             .unwrap();
 
@@ -4027,6 +4160,7 @@ mod tests {
                 is_init_sync: 0,
                 filter_rule: ModelFilterRule::default().to_db(),
                 open_cloud: false,
+                open_mirror: false,
             })
             .unwrap();
         let task = store.get_task(task_id).unwrap().unwrap();
@@ -4208,6 +4342,7 @@ mod tests {
                 is_init_sync: 0,
                 filter_rule: ModelFilterRule::default().to_db(),
                 open_cloud: false,
+                open_mirror: false,
             })
             .unwrap();
         let task = store.get_task(task_id).unwrap().unwrap();
@@ -4354,6 +4489,7 @@ mod tests {
                 is_init_sync: 0,
                 filter_rule: ModelFilterRule::default().to_db(),
                 open_cloud: false,
+                open_mirror: false,
             })
             .unwrap();
 
@@ -4549,6 +4685,7 @@ mod tests {
                 is_init_sync: 0,
                 filter_rule: ModelFilterRule::default().to_db(),
                 open_cloud: false,
+                open_mirror: false,
             })
             .unwrap();
         let task = store.get_task(task_id).unwrap().unwrap();
@@ -4624,5 +4761,200 @@ mod tests {
         assert_eq!(base.server_version, 1795680632);
         assert_eq!(base.content_version, 1795680633);
         assert_eq!(base.local_size, Some(11));
+    }
+
+    #[tokio::test]
+    async fn execute_upload_406_sync_prefer_local_overwrites_nas() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut genapply_calls = 0usize;
+            while genapply_calls < 2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos + 4);
+                    }
+                };
+                let Some(hdr_end) = header_end else {
+                    continue;
+                };
+                let hdr_text = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                let content_len = hdr_text
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < hdr_end + content_len {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let first_line = hdr_text.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /sync/gensign") {
+                    sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else if first_line.starts_with("POST /sync/genapply") {
+                    genapply_calls += 1;
+                    if genapply_calls == 1 {
+                        let body = "server content version is newer: client_content_version=1795680632, server_content_version=1795680633, server_version=1795680632, checksum_eq=false, client_file_size=12, server_file_size=11";
+                        let resp = format!(
+                            "HTTP/1.1 406 Not Acceptable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    } else {
+                        assert!(!hdr_text.to_ascii_lowercase().contains("x-sync-base-version:"));
+                        sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nx-version: 1795680650\r\nx-sync-content-version: 1795680651\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sync_root = dir.path().join("SyncRoot");
+        std::fs::create_dir_all(&sync_root).unwrap();
+        let local_file = sync_root.join("exam.xls");
+        std::fs::write(&local_file, b"local-winner").unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        store.set_setting("sync_prefer", "local").unwrap();
+        let task_id = store
+            .create_task(&TaskEntryCreate {
+                name: "Sync".into(),
+                address: addr.to_string(),
+                conn_type: "ip".into(),
+                uuid: "u406loc".into(),
+                identifier: "id406loc".into(),
+                mode: SyncMode::Bisynchronous,
+                nas_path: "/vol1/1000/Sync".into(),
+                pc_path: sync_root.to_string_lossy().into_owned(),
+                status: TaskStatus::Idle.as_i32(),
+                nas_acc_id: 1,
+                is_init_sync: 0,
+                filter_rule: ModelFilterRule::default().to_db(),
+                open_cloud: false,
+                open_mirror: false,
+            })
+            .unwrap();
+        let task = store.get_task(task_id).unwrap().unwrap();
+
+        let cf_hook: Arc<dyn CloudFilesHook> = Arc::new(NoopCloudFilesHook);
+        let dispatcher = TaskDispatcher::new(2, PathTaskState::default(), TaskStateActor::default());
+        let status = StatusTracker::new();
+        let echo = EchoSuppressor::new(Duration::from_secs(2));
+        let client = SyncClient::new(
+            SyncClientConfig {
+                address: addr.to_string(),
+                tls: false,
+                danger_accept_invalid_certs: false,
+                watch_root: "/vol1/1000/Sync".into(),
+                conn_id: "c1".into(),
+                ops_hash: 1,
+                uid: 1000,
+                sync_mode: SyncMode::Bisynchronous,
+                session_id: None,
+                request_timeout: Duration::from_secs(5),
+            },
+            SharedSyncSession::new(
+                Arc::new(AeadCtx::pre_ecdh()),
+                "tok",
+                fnsync_proto::pb::ServerSettings::default_fallback(),
+                None,
+            ),
+            BandwidthControl::default(),
+        )
+        .unwrap();
+
+        let local_meta = LocalEntryMeta {
+            is_dir: false,
+            size: 12,
+            mtime_secs: 1796841000,
+            is_dehydrated_placeholder: false,
+        };
+        let existing_base = BaseVersionRecord {
+            local_root: task.pc_path.clone(),
+            remote_root: task.nas_path.clone(),
+            local_path: local_file.to_string_lossy().into_owned(),
+            remote_path: "exam.xls".into(),
+            server_version: 1795680632,
+            content_version: 1795680632,
+            local_size: Some(11),
+            local_mtime: Some(1795680632),
+            updated_at: 1795680632,
+        };
+        let ctx = TaskExecCtx {
+            store: store.clone(),
+            dispatcher,
+            status,
+            cf_hook,
+            task: task.clone(),
+            client,
+            echo,
+        };
+
+        execute_upload(&ctx, "exam.xls", &local_file, &local_meta, Some(&existing_base))
+            .await
+            .unwrap();
+        let _ = srv.await;
+
+        assert_eq!(std::fs::read(&local_file).unwrap(), b"local-winner");
+        let conflicts: Vec<_> = std::fs::read_dir(&sync_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("Conflicted Copy"))
+            .collect();
+        assert!(conflicts.is_empty());
+
+        let base = store
+            .get_base_version(&task.pc_path, &task.nas_path, "exam.xls")
+            .unwrap()
+            .unwrap();
+        assert_eq!(base.server_version, 1795680650);
+        assert_eq!(base.content_version, 1795680651);
+        assert_eq!(base.local_size, Some(12));
+    }
+
+    #[test]
+    fn can_auto_reconnect_allows_running_and_transient_failed_only() {
+        assert!(can_auto_reconnect(Some(TaskRunState::Running)));
+        assert!(can_auto_reconnect(Some(TaskRunState::Errored(
+            TaskStatus::Error
+        ))));
+        assert!(can_auto_reconnect(Some(TaskRunState::Errored(
+            TaskStatus::Failed
+        ))));
+        assert!(!can_auto_reconnect(None));
+        assert!(!can_auto_reconnect(Some(TaskRunState::Paused)));
+        assert!(!can_auto_reconnect(Some(TaskRunState::Stopped)));
+        assert!(!can_auto_reconnect(Some(TaskRunState::Errored(
+            TaskStatus::AccountError
+        ))));
+        assert!(!can_auto_reconnect(Some(TaskRunState::Errored(
+            TaskStatus::FailedLocalDir
+        ))));
     }
 }

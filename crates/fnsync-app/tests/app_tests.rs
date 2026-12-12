@@ -225,6 +225,7 @@ async fn bridge_store_lookup_dehydrate_and_pipe_menu_round_trip() {
             is_init_sync: 0,
             filter_rule: FilterRule::default().to_db(),
             open_cloud: true,
+            open_mirror: false,
         })
         .unwrap();
 
@@ -556,6 +557,7 @@ async fn bridge_fetch_data_and_rename_round_trip_with_mock_sync_server() {
             is_init_sync: 0,
             filter_rule: FilterRule::default().to_db(),
             open_cloud: false,
+            open_mirror: false,
         })
         .unwrap();
 
@@ -983,6 +985,7 @@ async fn bridge_sync_root_identity_override_applies_prefix_and_aumid() {
         created_at: 0,
         updated_at: 0,
         open_cloud: 1,
+        open_mirror: 0,
     };
 
     let default_bridge =

@@ -282,3 +282,53 @@ pub fn build_conflict_path(rel_path: &str, device_label: &str, unix_secs: u64) -
         _ => conflict_name,
     }
 }
+
+/// Returns `true` when `path` selects an empty path, a Windows drive root (`C:`, `C:\`, `\\?\C:\`),
+/// or a bare UNC server/share root (`\\server` or `\\server\share`) that must not be bound as a sync root (`0.2.6`).
+pub fn is_forbidden_drive_root(path: &str, _open_cloud: bool) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    let mut norm = trimmed.replace('/', "\\");
+    if let Some(rest) = norm.strip_prefix(r"\\?\UNC\") {
+        norm = format!(r"\\{rest}");
+    } else if let Some(rest) = norm.strip_prefix(r"\\?\") {
+        norm = rest.to_string();
+    }
+
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = norm[2..].trim_matches('\\');
+        return rest.is_empty();
+    }
+
+    if let Some(unc_rest) = norm.strip_prefix(r"\\") {
+        let segments: Vec<&str> = unc_rest
+            .split('\\')
+            .filter(|s| !s.is_empty())
+            .collect();
+        return segments.len() <= 2;
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_forbidden_drive_root_blocks_drive_and_unc_roots_only() {
+        assert!(is_forbidden_drive_root("", false));
+        assert!(is_forbidden_drive_root("C:", false));
+        assert!(is_forbidden_drive_root(r"C:\", true));
+        assert!(is_forbidden_drive_root("D:/", false));
+        assert!(is_forbidden_drive_root(r"\\?\E:\", true));
+        assert!(is_forbidden_drive_root(r"\\nas\share", false));
+        assert!(!is_forbidden_drive_root(r"C:\Users\Sunny\Test", true));
+        assert!(!is_forbidden_drive_root(r"D:\Sync", false));
+        assert!(!is_forbidden_drive_root(r"\\nas\share\Docs", false));
+    }
+}

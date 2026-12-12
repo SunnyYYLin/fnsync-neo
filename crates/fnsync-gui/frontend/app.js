@@ -144,6 +144,7 @@
     status: null,
     extendedLogs: [],
     barLogs: [],
+    lockedFiles: [],
     barActionBusy: false,
     barLogReloadTimer: null,
     barLogsInFlight: false,
@@ -632,6 +633,16 @@
       state.tasks = Array.isArray(tasks) ? tasks : [];
       state.status = status;
       state.extendedLogs = Array.isArray(status?.extended_logs) ? status.extended_logs : [];
+      if (Number(status?.summary?.locked_waiting_count || 0) > 0 || Number(status?.total_status) === 10) {
+        try {
+          const locked = await api("/api/locked-files");
+          state.lockedFiles = Array.isArray(locked) ? locked : [];
+        } catch (_) {
+          state.lockedFiles = [];
+        }
+      } else {
+        state.lockedFiles = [];
+      }
       updateHeaderSpeed();
       syncTransferFallbackPolling();
       populateLogTaskFilter();
@@ -783,6 +794,18 @@
     }
 
     let html = "";
+    if (state.lockedFiles.length > 0) {
+      const sample = state.lockedFiles.slice(0, 3).map((f) => escapeHtml(f.relative || "")).filter(Boolean).join("、");
+      const more = state.lockedFiles.length > 3 ? ` 等 ${state.lockedFiles.length} 个文件` : "";
+      html += `
+        <div class="locked-banner">
+          <div>
+            <strong>有文件被本地程序占用，等待释放后自动继续同步：</strong>
+            <span>${sample}${more}</span>
+          </div>
+        </div>
+      `;
+    }
     for (const [accId, list] of groups.entries()) {
       const acc = accById.get(accId);
       const nasName = acc?.nas_name || list[0]?.nas_name || `NAS #${accId}`;
@@ -965,6 +988,11 @@
             <div class="meta-value">
               <span>${escapeHtml(modeName)}</span>
               ${
+                task.open_mirror
+                  ? `<span class="status-pill" style="margin-left:6px;background:var(--warning-soft);color:var(--warning);border:1px solid rgba(221,107,32,0.28);">镜像同步</span>`
+                  : ""
+              }
+              ${
                 task.open_cloud
                   ? `<span title="按需同步 (Cloud Files)" style="display:inline-flex;align-items:center;color:var(--primary);">
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -1015,8 +1043,16 @@
     } else if (action === "open_local") {
       revealPath(task.pc_path);
     } else if (action === "edit_task") {
+      if (Number(task.runtime_status ?? task.status) === 2) {
+        showToast("任务正在同步，请先暂停任务再修改设置", "err");
+        return;
+      }
       openEditTaskModal(task, "task");
     } else if (action === "edit_folders") {
+      if (Number(task.runtime_status ?? task.status) === 2) {
+        showToast("任务正在同步，请先暂停任务再修改设置", "err");
+        return;
+      }
       openEditTaskModal(task, "folders");
     } else if (action === "logs") {
       switchRoute("log", { taskId });
@@ -1257,6 +1293,7 @@
     const downVal = Number(s.download_limit_kbps ?? -1);
     const logDays = map.log_save_day || "0";
     const logSize = map.log_save_size || "0";
+    const syncPrefer = map.sync_prefer === "local" ? "local" : "remote";
     const sys = state.systemInfo || {};
     const dataDir = sys.data_dir || s.data_dir || "";
     const logPath = sys.log_path || s.log_path || (dataDir ? joinWinPath(dataDir, "fnsync.log") : "");
@@ -1301,6 +1338,22 @@
               <option value="180" ${logDays === "180" ? "selected" : ""}>180 天</option>
               <option value="360" ${logDays === "360" ? "selected" : ""}>360 天</option>
             </select>
+          </div>
+          <div class="setting-row" style="align-items:flex-start;">
+            <div>
+              <div class="setting-label">文件冲突策略</div>
+              <div class="field-hint" style="margin-top:4px;max-width:460px;">当本地与 NAS 两端同时修改同一文件时，“优先云端”保留本地冲突副本，“优先本地”将直接覆盖 NAS 文件。</div>
+            </div>
+            <div style="display:flex;gap:14px;align-items:center;padding-top:2px;">
+              <label class="checkbox-label" style="margin:0;">
+                <input type="radio" name="setSyncPrefer" value="remote" ${syncPrefer === "remote" ? "checked" : ""} />
+                <span>优先云端</span>
+              </label>
+              <label class="checkbox-label" style="margin:0;">
+                <input type="radio" name="setSyncPrefer" value="local" ${syncPrefer === "local" ? "checked" : ""} />
+                <span>优先本地</span>
+              </label>
+            </div>
           </div>
         </div>
 
@@ -1415,6 +1468,22 @@
         showToast(err.message, "err");
       }
     };
+    let curSyncPrefer = syncPrefer;
+    document.querySelectorAll('input[name="setSyncPrefer"]').forEach((el) => {
+      el.onchange = async (e) => {
+        if (!e.target.checked) return;
+        const nextPrefer = e.target.value === "local" ? "local" : "remote";
+        try {
+          await api("/api/settings", { method: "PUT", body: { sync_prefer: nextPrefer } });
+          curSyncPrefer = nextPrefer;
+          showToast("文件冲突策略已更新", "ok");
+        } catch (err) {
+          showToast(err.message, "err");
+          const prevEl = document.querySelector(`input[name="setSyncPrefer"][value="${curSyncPrefer}"]`);
+          if (prevEl) prevEl.checked = true;
+        }
+      };
+    });
 
     const saveSpeed = async () => {
       const upOn = document.getElementById("setUpLimitEnabled").checked;
@@ -1983,6 +2052,7 @@
       name: "",
       mode: "bisynchronous",
       open_cloud: false,
+      open_mirror: false,
       pc_path: "",
       nas_path: "",
       filter_rule: DEFAULT_FILTER_RULE(),
@@ -2096,7 +2166,13 @@
           </label>
           <div class="field-hint">开启后，云端文件默认以占位符呈现以节省本地磁盘空间，打开时按需下载。</div>
         `
-            : ""
+            : `
+          <label class="checkbox-label">
+            <input id="wizOpenMirror" type="checkbox" ${w.open_mirror ? "checked" : ""} />
+            <span>启用镜像同步（单向严格一致：删除目标端多余文件）</span>
+          </label>
+          <div class="field-hint">警告：开启后，目标端多余或源端已删除的文件会被同步删除，请谨慎使用。</div>
+        `
         }
       `;
     } else if (w.step === 3) {
@@ -2194,11 +2270,20 @@
         card.onclick = () => {
           w.mode = card.dataset.wizMode;
           if (w.mode !== "bisynchronous") w.open_cloud = false;
+          if (w.mode === "bisynchronous") w.open_mirror = false;
           renderWizardModal();
         };
       });
       const oc = document.getElementById("wizOpenCloud");
-      if (oc) oc.onchange = (e) => (w.open_cloud = e.target.checked);
+      if (oc) oc.onchange = (e) => {
+        w.open_cloud = e.target.checked;
+        if (w.open_cloud) w.open_mirror = false;
+      };
+      const om = document.getElementById("wizOpenMirror");
+      if (om) om.onchange = (e) => {
+        w.open_mirror = e.target.checked;
+        if (w.open_mirror) w.open_cloud = false;
+      };
 
       document.getElementById("btnWizPrev").onclick = () => {
         w.error = "";
@@ -2413,10 +2498,18 @@
       return;
     }
     if (/^[a-zA-Z]:[\\/]?$/.test(pcPath) || pcPath === "/") {
-      w.error = "不能直接将磁盘根目录设为同步文件夹，请选择子文件夹";
+      w.error = "请勿选择磁盘根目录作为同步目录";
       renderWizardModal();
       return;
     }
+    try {
+      const check = await api(`/api/local/check-path?path=${encodeURIComponent(pcPath)}&open_cloud=${w.open_cloud && w.mode === "bisynchronous" ? "true" : "false"}`);
+      if (check?.forbidden_drive_root) {
+        w.error = "请勿选择磁盘根目录作为同步目录";
+        renderWizardModal();
+        return;
+      }
+    } catch (_) {}
     if (!nasPath || nasPath === "/") {
       w.error = "请选择 NAS 目标目录";
       renderWizardModal();
@@ -2451,6 +2544,7 @@
           nas_path: nasPath,
           pc_path: pcPath,
           open_cloud: Boolean(w.open_cloud && w.mode === "bisynchronous"),
+          open_mirror: Boolean(w.open_mirror && w.mode !== "bisynchronous"),
           filter_rule: w.filter_rule,
           paused: false
         }
@@ -2665,6 +2759,7 @@
       name: task.name || "",
       mode: task.mode || "bisynchronous",
       open_cloud: Boolean(task.open_cloud),
+      open_mirror: Boolean(task.open_mirror),
       filter_rule: JSON.parse(JSON.stringify(task.filter_rule || DEFAULT_FILTER_RULE())),
       excludedSet: new Set(Array.isArray(task.excluded_folders) ? task.excluded_folders : []),
       treeNodes: new Map(), // parentRel -> FolderLayerInfo[]
@@ -2774,7 +2869,13 @@
             <span>按需同步 (Cloud Files)${wasCloud ? "（创建时已开启，不可取消）" : ""}</span>
           </label>
         `
-            : ""
+            : `
+          <label class="checkbox-label">
+            <input id="edOpenMirror" type="checkbox" ${em.open_mirror ? "checked" : ""} />
+            <span>镜像同步（删除目标端多余文件）</span>
+          </label>
+          <div class="field-hint">警告：开启后，目标端多余或源端已删除的文件会被同步删除，修改模式后将重算基线。</div>
+        `
         }
       `;
     } else if (em.tab === "filter") {
@@ -2844,11 +2945,20 @@
         card.onclick = () => {
           em.mode = card.dataset.edMode;
           if (em.mode !== "bisynchronous") em.open_cloud = false;
+          if (em.mode === "bisynchronous") em.open_mirror = false;
           renderEditTaskModal();
         };
       });
       const oc = document.getElementById("edOpenCloud");
-      if (oc) oc.onchange = (e) => (em.open_cloud = e.target.checked);
+      if (oc) oc.onchange = (e) => {
+        em.open_cloud = e.target.checked;
+        if (em.open_cloud) em.open_mirror = false;
+      };
+      const om = document.getElementById("edOpenMirror");
+      if (om) om.onchange = (e) => {
+        em.open_mirror = e.target.checked;
+        if (em.open_mirror) em.open_cloud = false;
+      };
     } else if (em.tab === "filter") {
       bindFilterRuleEvents(root, em.filter_rule, renderEditTaskModal);
     } else if (em.tab === "folders") {
@@ -2907,6 +3017,7 @@
           name: em.name.trim(),
           mode: em.mode,
           open_cloud: em.mode === "bisynchronous" ? em.open_cloud : false,
+          open_mirror: em.mode !== "bisynchronous" ? Boolean(em.open_mirror) : false,
           filter_rule: em.filter_rule,
           excluded_folders: excluded
         }
@@ -3028,6 +3139,15 @@
         label: "正在连接...",
         cls: "",
         icon: `<svg class="spin" viewBox="0 0 24 24" fill="none" stroke="#2173DF" stroke-width="2.4"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`,
+        showSpeeds: false,
+        quickAction: null
+      };
+    }
+    if (totalStatus === 10) {
+      return {
+        label: "文件被占用，等待释放",
+        cls: "muted",
+        icon: `<svg viewBox="0 0 24 24" fill="#DD6B20"><circle cx="12" cy="12" r="10"/><line x1="12" y1="7" x2="12" y2="12.5" stroke="white" stroke-width="2.4" stroke-linecap="round"/><circle cx="12" cy="16.5" r="1.3" fill="white"/></svg>`,
         showSpeeds: false,
         quickAction: null
       };

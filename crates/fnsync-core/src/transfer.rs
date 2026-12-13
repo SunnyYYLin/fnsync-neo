@@ -241,7 +241,11 @@ pub async fn download_to_file(
         && opts.expected_size.is_none_or(|s| s <= RSYNC_MAX_IN_MEMORY_BYTES)
         && tokio::fs::metadata(local_path)
             .await
-            .is_ok_and(|m| m.is_file() && m.len() <= RSYNC_MAX_IN_MEMORY_BYTES);
+            .is_ok_and(|m| {
+                m.is_file()
+                    && m.len() <= RSYNC_MAX_IN_MEMORY_BYTES
+                    && !is_dehydrated_cloud_meta(&m)
+            });
     if eligible_for_in_memory_rsync {
         let local_bytes = tokio::fs::read(local_path).await?;
         let sig_opts: SignatureOptions = rsync_signature_options(local_bytes.len() as u64);
@@ -674,6 +678,34 @@ fn to_wide_null(path: &Path) -> Vec<u16> {
         .collect()
 }
 
+/// Returns `true` when raw Win32 attributes indicate a dehydrated Cloud Files placeholder
+/// (`FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x0040_0000` or `FILE_ATTRIBUTE_OFFLINE = 0x0000_1000`).
+pub(crate) fn is_dehydrated_cloud_attributes(attrs: u32) -> bool {
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    (attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE)) != 0
+}
+
+fn is_dehydrated_cloud_meta(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        is_dehydrated_cloud_attributes(meta.file_attributes())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Returns `true` if `path` currently resolves to a dehydrated Cloud Files placeholder.
+pub(crate) fn is_dehydrated_cloud_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|m| !m.is_dir() && is_dehydrated_cloud_meta(&m))
+}
+
 async fn atomic_replace_file(staging: &Path, target: &Path) -> CoreResult<()> {
     #[cfg(windows)]
     {
@@ -731,15 +763,17 @@ async fn atomic_replace_file(staging: &Path, target: &Path) -> CoreResult<()> {
             move_err.raw_os_error(),
             Some(ERROR_CLOUD_FILE_UNSUCCESSFUL) | Some(ERROR_ACCESS_DENIED)
         ) {
-            let staging_mtime = tokio::fs::metadata(staging)
-                .await
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(system_time_to_unix_secs);
-            if tokio::fs::copy(staging, target).await.is_ok() {
-                let _ = apply_remote_timestamps(target, staging_mtime);
-                let _ = tokio::fs::remove_file(staging).await;
-                return Ok(());
+            if !is_dehydrated_cloud_file(target) {
+                let staging_mtime = tokio::fs::metadata(staging)
+                    .await
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(system_time_to_unix_secs);
+                if tokio::fs::copy(staging, target).await.is_ok() {
+                    let _ = apply_remote_timestamps(target, staging_mtime);
+                    let _ = tokio::fs::remove_file(staging).await;
+                    return Ok(());
+                }
             }
             if target.exists() && tokio::fs::remove_file(target).await.is_ok() {
                 let src = Arc::clone(&src_wide);
@@ -934,5 +968,13 @@ mod tests {
         atomic_replace_file(&staging, &target).await.unwrap();
         assert!(!staging.exists());
         assert_eq!(tokio::fs::read(&target).await.unwrap(), b"new-content");
+    }
+
+    #[test]
+    fn is_dehydrated_cloud_attributes_detects_recall_and_offline_bits() {
+        assert!(is_dehydrated_cloud_attributes(0x0040_1620));
+        assert!(is_dehydrated_cloud_attributes(0x0040_0020));
+        assert!(is_dehydrated_cloud_attributes(0x0000_1020));
+        assert!(!is_dehydrated_cloud_attributes(0x0000_0020));
     }
 }

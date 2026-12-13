@@ -467,22 +467,31 @@ pub fn sync_placeholder_state(cldapi: &CldApi, path: &Path) -> CfResult<()> {
     let handle = open_write_dac_with_fallback(path, MENU_ACTION_ACCESS)?;
     let info = cldapi.get_placeholder_info(handle.raw())?;
 
-    match info.pin_state {
-        CfPinState::Unpinned => {
-            cldapi.set_pin_state(
-                handle.raw(),
-                CF_PIN_STATE(CfPinState::Unspecified as i32),
-                CF_SET_PIN_FLAG_NONE,
-            )?;
+    let is_dehydrated_file = !path.is_dir()
+        && std::fs::symlink_metadata(path).ok().is_some_and(|m| {
+            use std::os::windows::fs::MetadataExt;
+            (m.file_attributes() & (0x0040_0000 | 0x0000_1000)) != 0
+                || (m.len() > 0 && info.on_disk_data_size == 0)
+        });
+
+    if !is_dehydrated_file {
+        match info.pin_state {
+            CfPinState::Unpinned => {
+                cldapi.set_pin_state(
+                    handle.raw(),
+                    CF_PIN_STATE(CfPinState::Unspecified as i32),
+                    CF_SET_PIN_FLAG_NONE,
+                )?;
+            }
+            CfPinState::Excluded => {
+                cldapi.set_pin_state(
+                    handle.raw(),
+                    CF_PIN_STATE(CfPinState::Inherit as i32),
+                    CF_SET_PIN_FLAG_NONE,
+                )?;
+            }
+            _ => {}
         }
-        CfPinState::Excluded => {
-            cldapi.set_pin_state(
-                handle.raw(),
-                CF_PIN_STATE(CfPinState::Inherit as i32),
-                CF_SET_PIN_FLAG_NONE,
-            )?;
-        }
-        _ => {}
     }
 
     if info.in_sync_state != CfInSyncState::InSync {

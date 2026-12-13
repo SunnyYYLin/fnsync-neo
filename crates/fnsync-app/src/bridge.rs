@@ -15,7 +15,8 @@ use fnsync_cfapi::{
         convert_to_placeholder, create_placeholders,
         dehydrate_placeholder as cf_dehydrate_placeholder, get_placeholder_info,
         hydrate_placeholder as cf_hydrate_placeholder, is_placeholder, mark_placeholder_in_sync,
-        to_win32_path_string, PlaceholderCreateSpec, UPDATE_FLAGS_MARK_IN_SYNC_PARTIAL,
+        sync_placeholder_state, to_win32_path_string, PlaceholderCreateSpec,
+        UPDATE_FLAGS_MARK_IN_SYNC_PARTIAL,
     },
     registrar::{register_sync_root, unregister_sync_root, SyncRootConfig},
     shell_notify::{notify_update_dir, notify_update_item},
@@ -44,8 +45,8 @@ use uuid::Uuid;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::CloudFilters::{
-    CF_FS_METADATA, CF_SET_PIN_FLAG_NONE, CF_SET_PIN_FLAG_RECURSE, CF_UPDATE_FLAGS,
-    CF_UPDATE_FLAG_ALLOW_PARTIAL,
+    CF_FS_METADATA, CF_IN_SYNC_STATE, CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE,
+    CF_SET_PIN_FLAG_RECURSE, CF_UPDATE_FLAGS, CF_UPDATE_FLAG_ALLOW_PARTIAL,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
@@ -605,20 +606,45 @@ impl CloudFilesHook for CloudFilesBridge {
                     },
                     FileSize: req.file_size as i64,
                 };
-                let flags = if req.mark_in_sync {
-                    CF_UPDATE_FLAGS(UPDATE_FLAGS_MARK_IN_SYNC_PARTIAL)
+                if req.mark_in_sync {
+                    if cldapi
+                        .update_placeholder(
+                            handle.0,
+                            Some(&fs_meta),
+                            id_bytes.as_deref(),
+                            None,
+                            CF_UPDATE_FLAGS(UPDATE_FLAGS_MARK_IN_SYNC_PARTIAL),
+                        )
+                        .is_err()
+                    {
+                        cldapi
+                            .update_placeholder(
+                                handle.0,
+                                Some(&fs_meta),
+                                id_bytes.as_deref(),
+                                None,
+                                CF_UPDATE_FLAG_ALLOW_PARTIAL,
+                            )
+                            .map_err(cf_err_to_core)?;
+                        cldapi
+                            .set_in_sync_state(
+                                handle.0,
+                                CF_IN_SYNC_STATE(CfInSyncState::InSync as i32),
+                                CF_SET_IN_SYNC_FLAG_NONE,
+                            )
+                            .map_err(cf_err_to_core)?;
+                    }
                 } else {
-                    CF_UPDATE_FLAG_ALLOW_PARTIAL
-                };
-                cldapi
-                    .update_placeholder(
-                        handle.0,
-                        Some(&fs_meta),
-                        id_bytes.as_deref(),
-                        None,
-                        flags,
-                    )
-                    .map_err(cf_err_to_core)?;
+                    cldapi
+                        .update_placeholder(
+                            handle.0,
+                            Some(&fs_meta),
+                            id_bytes.as_deref(),
+                            None,
+                            CF_UPDATE_FLAG_ALLOW_PARTIAL,
+                        )
+                        .map_err(cf_err_to_core)?;
+                }
             }
 
             if !identity.node_id.is_empty() {
@@ -679,7 +705,9 @@ impl CloudFilesHook for CloudFilesBridge {
                     }
                 }
             } else {
-                mark_placeholder_in_sync(&cldapi, &path).map_err(cf_err_to_core)?;
+                sync_placeholder_state(&cldapi, &path)
+                    .or_else(|_| mark_placeholder_in_sync(&cldapi, &path))
+                    .map_err(cf_err_to_core)?;
                 if let Ok(info) = get_placeholder_info(&cldapi, &path) {
                     if let Ok(id) = info.parse_identity() {
                         let task_id = id.task_id as i64;

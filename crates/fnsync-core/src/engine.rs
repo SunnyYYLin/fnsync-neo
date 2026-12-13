@@ -2518,21 +2518,33 @@ async fn handle_nas_event_batch(
                 if task.open_cloud != 0 && !cf_hook.is_isolated() {
                     if let Some(ph) = cf_hook.get_placeholder_state(&local_path).await? {
                         if ph.is_placeholder && !ph.hydrated && ph.pin_state != CfPinState::Pinned {
-                            if let Some(node) = store.get_node_by_rel_path(task.id, &rel)? {
-                                echo.suppress(&rel);
-                                cf_hook
-                                    .update_placeholder(PlaceholderUpdateRequest {
-                                        task_id: task.id,
-                                        local_path,
-                                        node_id: node.node.id,
-                                        file_size: m.file_size.unwrap_or(0),
-                                        created_at_secs: m.fmtime.unwrap_or(0),
-                                        modified_at_secs: m.fmtime.unwrap_or(0),
-                                        mark_in_sync: true,
-                                        dehydrate: false,
-                                    })
-                                    .await?;
-                            }
+                            let node_id = ensure_node_uuid(store, task.id, &rel, NodeType::File)?;
+                            echo.suppress(&rel);
+                            cf_hook
+                                .update_placeholder(PlaceholderUpdateRequest {
+                                    task_id: task.id,
+                                    local_path: local_path.clone(),
+                                    node_id,
+                                    file_size: m.file_size.unwrap_or(0),
+                                    created_at_secs: m.fmtime.unwrap_or(0),
+                                    modified_at_secs: m.fmtime.unwrap_or(0),
+                                    mark_in_sync: true,
+                                    dehydrate: false,
+                                })
+                                .await?;
+                            let server_version =
+                                m.fmtime.filter(|&t| t > 0).map(|t| t as i64).unwrap_or(1);
+                            store.upsert_base_version(&BaseVersionRecord {
+                                local_root: task.pc_path.clone(),
+                                remote_root: task.nas_path.clone(),
+                                local_path: local_path.to_string_lossy().into_owned(),
+                                remote_path: rel.clone(),
+                                server_version,
+                                content_version: 1,
+                                local_size: m.file_size.map(|s| s as i64),
+                                local_mtime: m.fmtime.map(|t| t as i64),
+                                updated_at: now_secs(),
+                            })?;
                             continue;
                         }
                     }
@@ -2891,36 +2903,65 @@ async fn execute_three_way_action(
         }
         ThreeWayAction::Download => {
             if let Some(rm) = remote_meta {
-                if task.open_cloud != 0 && !cf_hook.is_isolated() && local_meta.is_none() {
-                    echo.suppress(rel_path);
-                    let node_id = ensure_node_uuid(store, task.id, rel_path, NodeType::File)?;
-                    let local_path_str = local_path.to_string_lossy().into_owned();
-                    let _ = cf_hook
-                        .create_placeholder(PlaceholderCreateRequest {
-                            task_id: task.id,
-                            sync_root: pc_root,
-                            rel_path: rel_path.to_string(),
-                            local_path: local_path.clone(),
-                            node_id,
-                            node_type: NodeType::File,
-                            file_size: rm.size,
-                            created_at_secs: rm.mtime_secs,
-                            modified_at_secs: rm.mtime_secs,
-                            mark_in_sync: true,
-                        })
-                        .await?;
-                    if let Err(e) = reconcile_placeholder_pin_state(
-                        cf_hook, echo, task.id, rel_path, &local_path,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            task_id = task.id,
-                            rel_path = %rel_path,
-                            error = %e,
-                            "reconcile_placeholder_pin_state after placeholder download non-fatal"
-                        );
+                let mut updated_placeholder_only = false;
+                if task.open_cloud != 0 && !cf_hook.is_isolated() {
+                    if local_meta.is_none() {
+                        echo.suppress(rel_path);
+                        let node_id = ensure_node_uuid(store, task.id, rel_path, NodeType::File)?;
+                        let _ = cf_hook
+                            .create_placeholder(PlaceholderCreateRequest {
+                                task_id: task.id,
+                                sync_root: pc_root,
+                                rel_path: rel_path.to_string(),
+                                local_path: local_path.clone(),
+                                node_id,
+                                node_type: NodeType::File,
+                                file_size: rm.size,
+                                created_at_secs: rm.mtime_secs,
+                                modified_at_secs: rm.mtime_secs,
+                                mark_in_sync: true,
+                            })
+                            .await?;
+                        if let Err(e) = reconcile_placeholder_pin_state(
+                            cf_hook, echo, task.id, rel_path, &local_path,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                task_id = task.id,
+                                rel_path = %rel_path,
+                                error = %e,
+                                "reconcile_placeholder_pin_state after placeholder download non-fatal"
+                            );
+                        }
+                        updated_placeholder_only = true;
+                    } else if local_meta.is_some_and(|lm| lm.is_dehydrated_placeholder) {
+                        if let Some(ph) = cf_hook.get_placeholder_state(&local_path).await? {
+                            if ph.is_placeholder
+                                && !ph.hydrated
+                                && ph.pin_state != CfPinState::Pinned
+                            {
+                                let node_id =
+                                    ensure_node_uuid(store, task.id, rel_path, NodeType::File)?;
+                                echo.suppress(rel_path);
+                                cf_hook
+                                    .update_placeholder(PlaceholderUpdateRequest {
+                                        task_id: task.id,
+                                        local_path: local_path.clone(),
+                                        node_id,
+                                        file_size: rm.size,
+                                        created_at_secs: rm.mtime_secs,
+                                        modified_at_secs: rm.mtime_secs,
+                                        mark_in_sync: true,
+                                        dehydrate: false,
+                                    })
+                                    .await?;
+                                updated_placeholder_only = true;
+                            }
+                        }
                     }
+                }
+                if updated_placeholder_only {
                     let server_version = rm.version.unwrap_or(if rm.mtime_secs > 0 {
                         rm.mtime_secs as i64
                     } else {
@@ -2929,10 +2970,10 @@ async fn execute_three_way_action(
                     store.upsert_base_version(&BaseVersionRecord {
                         local_root: task.pc_path.clone(),
                         remote_root: task.nas_path.clone(),
-                        local_path: local_path_str,
+                        local_path: local_path.to_string_lossy().into_owned(),
                         remote_path: rel_path.to_string(),
                         server_version,
-                        content_version: 1,
+                        content_version: base.map(|b| b.content_version).unwrap_or(1),
                         local_size: Some(rm.size as i64),
                         local_mtime: Some(rm.mtime_secs as i64),
                         updated_at: now_secs(),
@@ -3437,6 +3478,13 @@ async fn execute_download(
         make_throttled_progress_cb(status.clone(), Arc::clone(cf_hook), meta.clone());
 
     let remote_path = join_remote_path(&task.nas_path, rel_path);
+    let is_dehydrated = crate::transfer::is_dehydrated_cloud_file(local_path)
+        || cf_hook
+            .get_placeholder_state(local_path)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|ph| ph.is_placeholder && !ph.hydrated);
     let res = download_to_file(
         client,
         &remote_path,
@@ -3444,7 +3492,7 @@ async fn execute_download(
         DownloadOptions {
             expected_size: Some(remote_meta.size),
             base_version: remote_meta.version,
-            use_rsync_if_local_exists: local_path.exists(),
+            use_rsync_if_local_exists: local_path.exists() && !is_dehydrated,
             resume_partial: true,
         },
         Some(&*progress_cb),
@@ -4956,5 +5004,166 @@ mod tests {
         assert!(!can_auto_reconnect(Some(TaskRunState::Errored(
             TaskStatus::FailedLocalDir
         ))));
+    }
+
+    #[tokio::test]
+    async fn reconcile_download_updates_unpinned_dehydrated_placeholder_without_downloading() {
+        use std::sync::Mutex;
+        use crate::hooks::PlaceholderState;
+
+        struct UpdateMockHook {
+            updates: Mutex<Vec<(u64, u64)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CloudFilesHook for UpdateMockHook {
+            async fn register_sync_root(&self, _task: &Task) -> CoreResult<bool> {
+                Ok(false)
+            }
+            async fn connect_sync_root(&self, _task: &Task) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn disconnect_sync_root(&self, _task_id: i64) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn unregister_sync_root(&self, _task: &Task) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn create_placeholder(&self, _req: PlaceholderCreateRequest) -> CoreResult<Option<u64>> {
+                Ok(None)
+            }
+            async fn update_placeholder(&self, req: PlaceholderUpdateRequest) -> CoreResult<()> {
+                self.updates
+                    .lock()
+                    .unwrap()
+                    .push((req.file_size, req.modified_at_secs));
+                Ok(())
+            }
+            async fn mark_in_sync(&self, _path: &Path) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn set_pin_state(&self, _path: &Path, _action: CfPinAction, _recurse: bool) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn dehydrate_placeholder(&self, _path: &Path) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn hydrate_placeholder(&self, _path: &Path) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn get_placeholder_state(&self, _path: &Path) -> CoreResult<Option<PlaceholderState>> {
+                Ok(Some(PlaceholderState {
+                    is_placeholder: true,
+                    identity: None,
+                    pin_state: CfPinState::Unspecified,
+                    in_sync_state: CfInSyncState::InSync,
+                    hydrated: false,
+                    file_index: Some(1),
+                }))
+            }
+            async fn notify_shell_update(&self, _path: &Path, _is_dir: bool) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn update_transfer_progress(&self, _path: &Path, _c: u64, _t: u64) -> CoreResult<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sync_root = dir.path().join("OnlineDocs");
+        std::fs::create_dir_all(&sync_root).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let task_id = store
+            .create_task(&TaskEntryCreate {
+                name: "OnlineDocs".into(),
+                address: "127.0.0.1:9".into(),
+                conn_type: "ip".into(),
+                uuid: "u1".into(),
+                identifier: "id-ph".into(),
+                mode: SyncMode::Bisynchronous,
+                nas_path: "/vol2/1000/sync/Documents".into(),
+                pc_path: sync_root.to_string_lossy().into_owned(),
+                status: TaskStatus::Idle.as_i32(),
+                nas_acc_id: 1,
+                is_init_sync: 1,
+                filter_rule: ModelFilterRule::default().to_db(),
+                open_cloud: true,
+                open_mirror: false,
+            })
+            .unwrap();
+        let task = store.get_task(task_id).unwrap().unwrap();
+        let client = SyncClient::new(
+            SyncClientConfig {
+                address: "127.0.0.1:9".into(),
+                tls: false,
+                danger_accept_invalid_certs: false,
+                watch_root: task.nas_path.clone(),
+                conn_id: "c1".into(),
+                ops_hash: 1,
+                uid: 1000,
+                sync_mode: SyncMode::Bisynchronous,
+                session_id: None,
+                request_timeout: Duration::from_secs(1),
+            },
+            SharedSyncSession::new(
+                Arc::new(AeadCtx::pre_ecdh()),
+                "tok",
+                fnsync_proto::pb::ServerSettings::default_fallback(),
+                None,
+            ),
+            BandwidthControl::default(),
+        )
+        .unwrap();
+
+        let hook = Arc::new(UpdateMockHook {
+            updates: Mutex::new(Vec::new()),
+        });
+        let cf_hook: Arc<dyn CloudFilesHook> = hook.clone();
+        let dispatcher = TaskDispatcher::new(2, PathTaskState::default(), TaskStateActor::default());
+        let status = StatusTracker::new();
+        let echo = EchoSuppressor::new(Duration::from_secs(2));
+        let ctx = TaskExecCtx {
+            store: store.clone(),
+            dispatcher,
+            status,
+            cf_hook,
+            task: task.clone(),
+            client,
+            echo,
+        };
+
+        let local_meta = LocalEntryMeta {
+            is_dir: false,
+            size: 204809,
+            mtime_secs: 1796879137,
+            is_dehydrated_placeholder: true,
+        };
+        let remote_meta = RemoteEntryMeta {
+            is_dir: false,
+            size: 300000,
+            mtime_secs: 1797151000,
+            version: Some(1797151000),
+            deleted: false,
+        };
+
+        execute_three_way_action(
+            &ctx,
+            "NPEE/6.jpg",
+            Some(&local_meta),
+            Some(&remote_meta),
+            None,
+            ThreeWayAction::Download,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(hook.updates.lock().unwrap().as_slice(), &[(300000, 1797151000)]);
+        let bv = store
+            .get_base_version(&task.pc_path, &task.nas_path, "NPEE/6.jpg")
+            .unwrap()
+            .unwrap();
+        assert_eq!(bv.server_version, 1797151000);
+        assert_eq!(bv.local_size, Some(300000));
+        assert_eq!(bv.local_mtime, Some(1797151000));
     }
 }

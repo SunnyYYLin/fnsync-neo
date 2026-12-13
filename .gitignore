@@ -7,3 +7,11 @@ packaging/out/
 *.cer
 *.pfx
 *.zip
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+*.key
+*.pem
+.DS_Store
+Thumbs.db

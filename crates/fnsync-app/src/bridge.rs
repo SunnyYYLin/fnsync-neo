@@ -199,7 +199,7 @@ impl CloudFilesBridge {
             .as_ref()
             .is_some_and(|p| !p.is_empty());
         let display = if has_prefix {
-            format!("飞牛同步 (ARM64) - {}", task.name)
+            format!("飞牛同步 (Neo) - {}", task.name)
         } else if task.name.trim().is_empty() {
             format!("FnSync Task {}", task.id)
         } else {

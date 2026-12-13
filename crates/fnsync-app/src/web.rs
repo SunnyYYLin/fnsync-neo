@@ -899,7 +899,7 @@ async fn finalize_login_account(
         normalized_addr.clone()
     };
     let uid = login.resp.uid.unwrap_or(nas_info.uid);
-    let computer_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "FnSync-ARM64".into());
+    let computer_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "FnSync-Neo".into());
 
     let acc_id = if let Some(existing) = state
         .store
@@ -1131,7 +1131,7 @@ async fn post_accounts_oauth(
             .filter(|s| !s.is_empty())
             .unwrap_or(&normalized_addr)
             .to_string();
-        let computer_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "FnSync-ARM64".into());
+        let computer_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "FnSync-Neo".into());
         state
             .store
             .insert_nas_account(&NasAccountCreate {

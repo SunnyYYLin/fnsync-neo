@@ -8,7 +8,24 @@ use windows::Win32::System::Registry::{
 };
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const AUTOSTART_VALUE_NAME: &str = "FnSyncArm64";
+const AUTOSTART_VALUE_NAME: &str = "FnSyncNeo";
+const LEGACY_AUTOSTART_VALUE_NAME: &str = "FnSyncArm64";
+
+fn query_run_value_exists(hkey: HKEY, value_name: &str) -> bool {
+    let name_w = to_wide_null(value_name);
+    let mut size = 0u32;
+    unsafe { RegQueryValueExW(hkey, PCWSTR(name_w.as_ptr()), None, None, None, Some(&mut size)) }
+        .is_ok()
+}
+
+fn delete_run_value_if_exists(hkey: HKEY, value_name: &str) -> Result<(), String> {
+    let name_w = to_wide_null(value_name);
+    let del_err = unsafe { RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr())) };
+    if del_err.is_err() && del_err != ERROR_FILE_NOT_FOUND {
+        return Err(format!("RegDeleteValueW failed for {value_name}: {:?}", del_err));
+    }
+    Ok(())
+}
 
 struct OwnedRegKey(HKEY);
 
@@ -46,10 +63,8 @@ pub fn is_autostart_enabled(isolated: bool) -> bool {
         return false;
     }
     let _guard = OwnedRegKey(hkey);
-    let name_w = to_wide_null(AUTOSTART_VALUE_NAME);
-    let mut size = 0u32;
-    unsafe { RegQueryValueExW(hkey, PCWSTR(name_w.as_ptr()), None, None, None, Some(&mut size)) }
-        .is_ok()
+    query_run_value_exists(hkey, AUTOSTART_VALUE_NAME)
+        || query_run_value_exists(hkey, LEGACY_AUTOSTART_VALUE_NAME)
 }
 
 /// Enables or disables the HKCU Run autostart entry.
@@ -98,6 +113,7 @@ pub fn set_autostart_enabled(isolated: bool, enabled: bool) -> Result<(), String
         if set_err.is_err() {
             return Err(format!("RegSetValueExW failed: {:?}", set_err));
         }
+        let _ = delete_run_value_if_exists(hkey, LEGACY_AUTOSTART_VALUE_NAME);
     } else {
         let mut hkey = HKEY::default();
         let err = unsafe {
@@ -113,10 +129,8 @@ pub fn set_autostart_enabled(isolated: bool, enabled: bool) -> Result<(), String
             return Ok(());
         }
         let _guard = OwnedRegKey(hkey);
-        let del_err = unsafe { RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr())) };
-        if del_err.is_err() && del_err != ERROR_FILE_NOT_FOUND {
-            return Err(format!("RegDeleteValueW failed: {:?}", del_err));
-        }
+        delete_run_value_if_exists(hkey, AUTOSTART_VALUE_NAME)?;
+        delete_run_value_if_exists(hkey, LEGACY_AUTOSTART_VALUE_NAME)?;
     }
 
     Ok(())

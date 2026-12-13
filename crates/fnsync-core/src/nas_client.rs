@@ -817,8 +817,8 @@ async fn dispatch_ws_text(
 }
 
 fn default_client_did() -> String {
-    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "FnSyncARM64".into());
-    format!("fnsync-arm64-{host}")
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "FnSyncNeo".into());
+    format!("fnsync-neo-{host}")
 }
 
 fn unwrap_data_envelope(val: &Value) -> Value {

@@ -3,7 +3,7 @@ name = "fnsync-cfapi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Native ARM64 Windows Cloud Files API (CFAPI) engine and Explorer context-menu named pipe server for FnSync"
+description = "Windows ARM64/x64 Cloud Files API (CFAPI) engine and Explorer context-menu named pipe server for FnSync Neo"
 
 [dependencies]
 fnsync-proto = { path = "../fnsync-proto" }

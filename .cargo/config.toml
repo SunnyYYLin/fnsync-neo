@@ -1,2 +1,4 @@
-﻿[build]
-target = "aarch64-pc-windows-msvc"
+﻿# Default target follows the host Windows toolchain (aarch64 on ARM64, x86_64 on x64).
+# Cross-compile explicitly with:
+#   cargo build --release --target x86_64-pc-windows-msvc
+#   cargo build --release --target aarch64-pc-windows-msvc

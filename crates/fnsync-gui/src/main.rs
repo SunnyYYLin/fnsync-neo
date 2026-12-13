@@ -36,8 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:18765";
-const MAIN_SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\FnSyncArm64GuiSingleInstance";
-const BAR_SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\FnSyncArm64BarSingleInstance";
+const MAIN_SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\FnSyncNeoGuiSingleInstance";
+const BAR_SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\FnSyncNeoBarSingleInstance";
 const MAIN_WINDOW_TITLE: &str = "飞牛同步";
 const BAR_WINDOW_TITLE: &str = "飞牛同步状态";
 const OAUTH_WINDOW_LABEL: &str = "oauth";

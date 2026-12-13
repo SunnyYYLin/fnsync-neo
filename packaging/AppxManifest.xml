@@ -20,8 +20,8 @@
     ProcessorArchitecture="arm64" />
 
   <Properties>
-    <DisplayName>飞牛同步 (ARM64 Test)</DisplayName>
-    <PublisherDisplayName>FnSync ARM64 Test</PublisherDisplayName>
+    <DisplayName>飞牛同步 Neo (Test)</DisplayName>
+    <PublisherDisplayName>FnSync Neo Test</PublisherDisplayName>
     <Logo>Assets\icon.png</Logo>
     <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
   </Properties>
@@ -42,8 +42,8 @@
       uap10:RuntimeBehavior="win32App">
 
       <uap:VisualElements
-        DisplayName="飞牛同步 (ARM64 Test)"
-        Description="飞牛同步 ARM64 隔离测试云文件外壳扩展"
+        DisplayName="飞牛同步 Neo (Test)"
+        Description="飞牛同步 Neo 隔离测试云文件外壳扩展"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png"
@@ -67,7 +67,7 @@
           <com:ComServer>
             <com:SurrogateServer
               AppId="aaaaaaaa-0000-0000-0000-000000000001"
-              DisplayName="飞牛同步 ARM64 Test Shell Extension">
+              DisplayName="飞牛同步 Neo Test Shell Extension">
               <com:Class
                 Id="aaaaaaaa-0000-0000-0000-000000000002"
                 Path="trim_ext.dll"

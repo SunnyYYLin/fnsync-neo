@@ -3,7 +3,7 @@ name = "fnsync-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Lightweight native ARM64 FnSync daemon, CFAPI bridge, Win32 system tray, and on-demand local web dashboard"
+description = "Lightweight Windows ARM64/x64 FnSync Neo daemon, CFAPI bridge, Win32 system tray, and on-demand local web dashboard"
 
 [dependencies]
 fnsync-proto = { path = "../fnsync-proto" }

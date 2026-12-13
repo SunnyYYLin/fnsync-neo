@@ -1,4 +1,4 @@
-﻿//! `fnsync-cfapi`: Native ARM64 Windows Cloud Files API (CFAPI) engine and
+﻿//! `fnsync-cfapi`: Windows ARM64/x64 Cloud Files API (CFAPI) engine and
 //! `\\.\pipe\FnSyncContextMenu` IPC server for FnSync.
 //!
 //! Depends ONLY on `fnsync-proto` (not `fnsync-core`). Application crates wire `fnsync-core`

@@ -3,7 +3,7 @@ name = "fnsync-gui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tauri v2 desktop GUI shell for FnSync ARM64"
+description = "Tauri v2 desktop GUI shell for FnSync Neo (Windows ARM64/x64)"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

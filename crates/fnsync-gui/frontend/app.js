@@ -1412,7 +1412,7 @@
         </div>
 
         <div class="settings-section">
-          <h3 class="settings-title">关于 飞牛同步 ARM64</h3>
+          <h3 class="settings-title">关于 飞牛同步 Neo</h3>
           <div class="info-grid">
             <span class="info-key">守护进程版本</span>
             <span class="info-val">V${escapeHtml(sys.version || "-")} (${escapeHtml(sys.arch || "-")})</span>

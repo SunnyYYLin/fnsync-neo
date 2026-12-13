@@ -1,4 +1,4 @@
-﻿//! `fnsync-core`: Lightweight, low-power native ARM64 sync engine for FnSync (Direct-IP mode).
+﻿//! `fnsync-core`: Lightweight, low-power Windows ARM64/x64 sync engine for FnSync Neo (Direct-IP mode).
 //!
 //! Provides:
 //! - [`store`]: Unified single-DB WAL SQLite persistence (`fnsync_state.sqlite`), replacing

@@ -1,4 +1,4 @@
-﻿//! Native ARM64 `fnsync-app.exe` entry point.
+﻿//! Windows ARM64/x64 `fnsync-app.exe` entry point.
 //!
 //! Enforces strict power and memory discipline:
 //! - `tokio` multi-thread runtime capped at `worker_threads(2)` and `max_blocking_threads(4)`.

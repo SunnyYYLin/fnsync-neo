@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    Builds and self-signs an isolated ARM64 sparse MSIX identity package for trim_ext.dll.
+    Builds and self-signs a sparse MSIX identity package for trim_ext.dll (ARM64/x64/neutral).
 .DESCRIPTION
-    Packages packaging\AppxManifest.xml and packaging\Assets\*.png using the Windows 10/11 SDK
-    10.0.26100.0 ARM64 makeappx.exe and signtool.exe.
-    Generates an on-disk test PFX/CER without modifying any Windows certificate store
+    Packages packaging\AppxManifest.xml and packaging\Assets\*.png using Windows 10/11 SDK
+    makeappx.exe and signtool.exe for the requested -ProcessorArchitecture.
+    Generates an on-disk PFX/CER without modifying any Windows certificate store
     and NEVER installs certificates or registers the MSIX automatically.
 #>
 [CmdletBinding()]
@@ -20,7 +20,8 @@ param(
     [string]$VerbId = "TrimSyncTestMenu",
     [string]$MenuClsid = "aaaaaaaa-0000-0000-0000-000000000002",
     [string]$HandlersClsid = "aaaaaaaa-0000-0000-0000-000000000003",
-    [string]$SdkBin = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\arm64",
+    [string]$SdkBin = "",
+    [string]$DisplayName = "",
     [string]$OutputDir = "",
     [string]$OutputName = "FnSyncTestIdentity.msix",
     [string]$PfxPath = "",
@@ -32,6 +33,29 @@ $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = Join-Path $ScriptDir "out"
+}
+if ([string]::IsNullOrWhiteSpace($SdkBin)) {
+    $hostArchDir = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
+    $kitsRoot = "C:\Program Files (x86)\Windows Kits\10\bin"
+    $candidateBins = @()
+    if (Test-Path $kitsRoot) {
+        $candidateBins = Get-ChildItem -Path $kitsRoot -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d+\.' } |
+            Sort-Object Name -Descending |
+            ForEach-Object {
+                @(
+                    (Join-Path $_.FullName $hostArchDir),
+                    (Join-Path $_.FullName "x64"),
+                    (Join-Path $_.FullName "arm64")
+                )
+            }
+    }
+    $SdkBin = $candidateBins | Where-Object {
+        (Test-Path (Join-Path $_ "makeappx.exe")) -and (Test-Path (Join-Path $_ "signtool.exe"))
+    } | Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace($SdkBin)) {
+        throw "Could not locate Windows SDK makeappx.exe and signtool.exe under $kitsRoot. Pass -SdkBin explicitly."
+    }
 }
 
 $MakeAppx = Join-Path $SdkBin "makeappx.exe"
@@ -67,6 +91,7 @@ foreach ($png in @("icon.png", "Square44x44Logo.png", "Square150x150Logo.png")) 
 [xml]$xml = Get-Content -Raw -Encoding UTF8 $ManifestTemplate
 $nsMgr = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
 $nsMgr.AddNamespace("m", "http://schemas.microsoft.com/appx/manifest/foundation/windows10")
+$nsMgr.AddNamespace("uap", "http://schemas.microsoft.com/appx/manifest/uap/windows10")
 $nsMgr.AddNamespace("desktop3", "http://schemas.microsoft.com/appx/manifest/desktop/windows10/3")
 $nsMgr.AddNamespace("com", "http://schemas.microsoft.com/appx/manifest/com/windows10")
 
@@ -75,6 +100,13 @@ $identityNode.SetAttribute("Name", $IdentityName)
 $identityNode.SetAttribute("Publisher", $Publisher)
 $identityNode.SetAttribute("Version", $Version)
 $identityNode.SetAttribute("ProcessorArchitecture", $ProcessorArchitecture)
+
+if (-not [string]::IsNullOrWhiteSpace($DisplayName)) {
+    $propDisplay = $xml.SelectSingleNode("/m:Package/m:Properties/m:DisplayName", $nsMgr)
+    if ($null -ne $propDisplay) { $propDisplay.InnerText = $DisplayName }
+    $visElem = $xml.SelectSingleNode("//uap:VisualElements", $nsMgr)
+    if ($null -ne $visElem) { $visElem.SetAttribute("DisplayName", $DisplayName) }
+}
 
 $appNode = $xml.SelectSingleNode("/m:Package/m:Applications/m:Application", $nsMgr)
 $appNode.SetAttribute("Id", $AppId)
@@ -179,7 +211,7 @@ Write-Host ""
 Write-Host "Manual deployment instructions (run only when you choose to test):"
 Write-Host "  1. Trust the test cert (CurrentUser\Root) or enable Windows Developer Mode:"
 Write-Host "       Import-Certificate -FilePath `"$CerPath`" -CertStoreLocation `"Cert:\CurrentUser\Root`""
-Write-Host "  2. Stage external ARM64 binaries (trim_ext.dll, provider.exe, fnsync-app.exe, assets\provider.ico) into an isolated folder, e.g. C:\TestSparseRoot"
+Write-Host "  2. Stage target binaries (trim_ext.dll, provider.exe, fnsync-app.exe, assets\provider.ico) into an isolated folder, e.g. C:\TestSparseRoot"
 Write-Host "  3. Register sparse MSIX against ExternalLocation:"
 Write-Host "       Add-AppxPackage -Path `"$OutMsix`" -ExternalLocation `"C:\TestSparseRoot`""
 Write-Host "  4. Remove test registration after testing:"

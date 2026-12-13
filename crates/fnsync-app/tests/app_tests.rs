@@ -1003,7 +1003,7 @@ async fn bridge_sync_root_identity_override_applies_prefix_and_aumid() {
         );
     let override_cfg = override_bridge.build_sync_root_config(&task);
     assert_eq!(override_cfg.sync_root_id, "FnSyncArm64Test!Task-7");
-    assert_eq!(override_cfg.display_name, "飞牛同步 (ARM64) - MyDocs");
+    assert_eq!(override_cfg.display_name, "飞牛同步 (Neo) - MyDocs");
     assert_eq!(
         override_cfg.explicit_aumid.as_deref(),
         Some("FnSyncTest_123!App")

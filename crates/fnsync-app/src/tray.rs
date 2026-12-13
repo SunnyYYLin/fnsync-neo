@@ -48,8 +48,8 @@ const TRAY_ANIM_INTERVAL_MS: u32 = 180;
 const TRAY_ANIM_FRAME_COUNT: usize = 4;
 const MAIN_WINDOW_TITLE: &str = "飞牛同步";
 const BAR_WINDOW_TITLE: &str = "飞牛同步状态";
-const TRAY_WINDOW_CLASS: &str = "FnSyncArm64TrayWindow";
-const TRAY_WINDOW_TITLE: &str = "FnSync ARM64";
+const TRAY_WINDOW_CLASS: &str = "FnSyncNeoTrayWindow";
+const TRAY_WINDOW_TITLE: &str = "FnSync Neo";
 
 const IDM_STATUS_HEADER: usize = 1000;
 const IDM_OPEN_DASHBOARD: usize = 1001;
@@ -733,7 +733,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
         return;
     };
     let status_text = to_wide_null(&format!(
-        "飞牛同步 ARM64 — {}",
+        "飞牛同步 Neo — {}",
         status_label(ctx.sync_status())
     ));
     let open_gui_text = to_wide_null("打开主界面");
